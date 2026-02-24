@@ -38,7 +38,10 @@ If you do not know your Shared or Identity secrets, you must extract them from y
 * [Guide: How to retrieve Steam Shared & Identity Secrets](https://github.com/SteamTimeIdler/stidler/wiki/Getting-your-%27shared_secret%27-code-for-use-with-Auto-Restarter-on-Mobile-Authentication)
 
 ## To run in the background
-Create a shortcut to "ARSI.vbs" and add it to your startup folder.
+1.  Create a shortcut to `ARSI.exe`, open its **Properties** and add ` --background` to the end of the **Target** field.
+2.  Press `Win + R`, type `shell:startup` and move the shortcut into the folder that opens.
+
+No window opens in this mode. The output is written to `ARSI.log` next to the executable. To stop the program, end `ARSI.exe` in Task Manager.
 
 ## Roadmap & Future Improvements
 

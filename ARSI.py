@@ -1,5 +1,18 @@
+import ctypes
 import os
 import sys
+
+BACKGROUND = "--background" in sys.argv
+
+os.chdir(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)))
+
+if BACKGROUND:
+    sys.stdout = sys.stderr = open("ARSI.log", "w", encoding="utf-8", buffering=1)
+elif sys.stdout is None:
+    # The exe is built without a console so background mode never shows a window.
+    ctypes.windll.kernel32.AllocConsole()
+    sys.stdin = open("CONIN$")
+    sys.stdout = sys.stderr = open("CONOUT$", "w", buffering=1)
 
 # Fix for Google Protobuf error
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
@@ -22,8 +35,9 @@ from steam.enums import EResult
 
 # --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
 def pause_and_exit():
-    print("\n" + "="*40)
-    input("Program terminated. Press ENTER to exit...")
+    if not BACKGROUND:
+        print("\n" + "="*40)
+        input("Program terminated. Press ENTER to exit...")
     sys.exit()
 
 print("\n" + "="*40)
