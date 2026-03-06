@@ -6,5 +6,5 @@ password
 shared_secret
 // Put your identity secret here:
 identity_secret
-// Put your message to send to new invites here (leave blank for no message)
+// Put your message to send to new invites here (the invite is accepted for a moment to deliver it, leave blank to only reject)
 I don't accept friend invites!

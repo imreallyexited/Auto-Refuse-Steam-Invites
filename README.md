@@ -29,7 +29,11 @@ This tool operates as a standalone executable and requires no installation. It i
     * Replace `IDENTITY_SECRET_HERE` with your Steam Identity Secret.
     * *Note: These are required to generate mobile authentication codes automatically.*
 
-5.  **Launch**
+5.  **Set a Message (Optional)**
+    * The last line of `config.txt` is sent to everyone who invites you.
+    * *Note: Steam does not deliver messages to non-friends, so the invite is accepted for a moment and the person is removed right after. Leave the line blank to reject invites without accepting them.*
+
+6.  **Launch**
     Run the `ARSI.exe` file. The terminal window will open and display the connection status.
 
 ## Retrieving Steam Secrets

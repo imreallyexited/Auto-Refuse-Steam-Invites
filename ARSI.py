@@ -1,6 +1,7 @@
 import ctypes
 import os
 import sys
+import time
 
 BACKGROUND = "--background" in sys.argv
 
@@ -31,7 +32,8 @@ except ImportError:
 
 from steam import guard
 from steam.client import SteamClient
-from steam.enums import EResult
+from steam.enums import EChatEntryType, EFriendRelationship, EResult
+from steam.enums.emsg import EMsg
 
 # --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
 def pause_and_exit():
@@ -52,7 +54,7 @@ try:
         pause_and_exit()
 
     # Read config lines
-    config = open("config.txt", "r+").read().splitlines()
+    config = open("config.txt", "r+", encoding="utf-8-sig", errors="replace").read().splitlines()
     
     # Check if config has enough lines
     if len(config) < 8:
@@ -77,29 +79,66 @@ except Exception as e:
     print(f"ERROR: Issue with secret keys:\n{e}")
     pause_and_exit()
 
+message = config[9].strip() if len(config) > 9 else ""
+last_replaced = 0
+temporary_friends = set()
 client = SteamClient()
 
 @client.on("error")
 def handle_error(result):
     print(f"\nSteam Error: {result}")
 
-@client.on("connected")
-def handle_connected():
+@client.on("logged_on")
+def handle_logged_on():
     print(f"SUCCESS: Logged in as '{client.user.name}'")
     print("MODE: Auto-Refuse Invites is ACTIVE.")
     print("-" * 30)
     print("Waiting for invites... (Close window to stop)")
 
-@client.on("reconnect")
-def handle_reconnect(delay):
-    print(f"\nConnection lost. Reconnecting in {delay} seconds...")
-
 @client.on("disconnected")
 def handle_disconnect():
     print("\nDisconnected from Steam.")
-    if client.relogin_available:
-        print("Attempting to reconnect...")
-        client.reconnect(maxdelay=30)
+
+@client.on(EMsg.ClientLoggedOff)
+def handle_logged_off(msg):
+    global last_replaced
+    if msg.body.eresult == EResult.LogonSessionReplaced:
+        # Two running copies would keep kicking each other out.
+        if time.time() - last_replaced < 3600:
+            print("\nAnother copy of this program is using the same account. Stopping this one.")
+            pause_and_exit()
+        last_replaced = time.time()
+
+def send_message(user, user_id):
+    try:
+        # The library loads this by name, so PyInstaller only finds it here.
+        import steam.protobufs.steammessages_friendmessages_pb2
+
+        # Without a pending invite, add() would send one to them.
+        if user.relationship != EFriendRelationship.RequestRecipient:
+            return
+
+        # Steam only delivers messages between friends.
+        temporary_friends.add(user.steam_id)
+        client.friends.add(user)
+        for _ in range(100):
+            if user.relationship == EFriendRelationship.Friend:
+                break
+            client.sleep(0.1)
+
+        # user.send_message() would hide the answer.
+        reply = client.send_um_and_wait("FriendMessages.SendMessage#1", {
+            "steamid": user.steam_id,
+            "chat_entry_type": EChatEntryType.ChatMsg,
+            "message": message,
+        })
+        result = EResult(reply.header.eresult) if reply else EResult.Timeout
+        if result == EResult.OK:
+            print(f"ACTION: Sent your message to {user_id}")
+        else:
+            print(f"WARNING: Steam did not deliver your message to {user_id} ({result.name})")
+    except Exception as e:
+        print(f"ERROR: Could not send message. Reason: {e}")
 
 @client.friends.on("friend_invite")
 def reject_invite(user):
@@ -110,27 +149,70 @@ def reject_invite(user):
         user_id = "Unknown User"
 
     print(f"\nDETECTED: Invite from {user_id}")
+    if message:
+        send_message(user, user_id)
     try:
         client.friends.remove(user)
         print(f"ACTION: Rejected invite from {user_id}")
     except Exception as e:
         print(f"ERROR: Could not reject invite. Reason: {e}")
 
-try:
-    print("Connecting to Steam servers...")
-    
-    # Attempt login
-    result = client.login(username=config[1], password=config[3], two_factor_code=SA.get_code())
+@client.friends.on("friend_removed")
+def forget_temporary_friend(user):
+    temporary_friends.discard(user.steam_id)
 
-    if result != EResult.OK:
-        print(f"\nLOGIN FAILED! Error Code: {repr(result)}")
-        print("Possible causes:")
-        print("1. Invalid username or password.")
-        print("2. Invalid Shared Secret (Could not generate 2FA code).")
-        print("3. Steam servers are down.")
-        pause_and_exit()
-    
-    client.run_forever()
+@client.friends.on("ready")
+def remove_temporary_friends():
+    # The connection may have dropped before they were removed.
+    for steam_id in list(temporary_friends):
+        if steam_id not in client.friends:
+            temporary_friends.discard(steam_id)
+        elif client.friends[steam_id].relationship != EFriendRelationship.RequestRecipient:
+            client.friends.remove(steam_id)
+
+def connect():
+    # login() alone hangs on a silent server and crashes once all servers are marked bad.
+    while not client.channel_secured:
+        client.disconnect()
+        client.cm_servers.clear()
+        if client.connect(retry=3):
+            client.wait_event("channel_secured", timeout=15)
+        else:
+            client.sleep(30)
+
+try:
+    logged_in_before = False
+    refusals = 0
+    while True:
+        print("Connecting to Steam servers...")
+        connect()
+
+        # Attempt login
+        result = client.login(username=config[1], password=config[3], two_factor_code=SA.get_code())
+
+        if result == EResult.OK:
+            logged_in_before = True
+            refusals = 0
+            if client.logged_on:
+                client.wait_event("disconnected")
+            continue
+
+        # Steam sometimes refuses correct credentials too.
+        if result in (EResult.InvalidPassword, EResult.TwoFactorCodeMismatch):
+            refusals += 1
+
+        if not logged_in_before or refusals == 3:
+            print(f"\nLOGIN FAILED! Error Code: {repr(result)}")
+            print("Possible causes:")
+            print("1. Invalid username or password.")
+            print("2. Invalid Shared Secret (Could not generate 2FA code).")
+            print("3. Steam servers are down.")
+            pause_and_exit()
+
+        delay = 1800 if result in (EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle) else 60
+        print(f"Login refused ({result.name}). Trying again in {delay} seconds...")
+        client.disconnect()
+        client.sleep(delay)
 
 except KeyboardInterrupt:
     print("\nStopped by user.")
