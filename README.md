@@ -26,18 +26,20 @@ This tool operates as a standalone executable and requires no installation. It i
 
 4.  **Enter Security Secrets (2FA)**
     * Replace `SHARED_SECRET_HERE` with your Steam Shared Secret.
-    * Replace `IDENTITY_SECRET_HERE` with your Steam Identity Secret.
-    * *Note: These are required to generate mobile authentication codes automatically.*
+    * *Note: This is required to generate mobile authentication codes automatically. Do not enter your Identity Secret, the program does not need it and it can be used to confirm trades.*
 
 5.  **Set a Message (Optional)**
-    * The last line of `config.txt` is sent to everyone who invites you.
+    * The message in `config.txt` is sent to everyone who invites you.
     * *Note: Steam does not deliver messages to non-friends, so the invite is accepted for a moment and the person is removed right after. Leave the line blank to reject invites without accepting them.*
 
-6.  **Launch**
+6.  **Choose Your Status (Optional)**
+    * The program does not show you as online while it is running. Write `yes` below the online question in `config.txt` if you want it to.
+
+7.  **Launch**
     Run the `ARSI.exe` file. The terminal window will open and display the connection status.
 
 ## Retrieving Steam Secrets
-If you do not know your Shared or Identity secrets, you must extract them from your mobile authenticator device or desktop authenticator application.
+If you do not know your Shared Secret, you must extract it from your mobile authenticator device or desktop authenticator application.
 
 * [Guide: How to retrieve Steam Shared & Identity Secrets](https://github.com/SteamTimeIdler/stidler/wiki/Getting-your-%27shared_secret%27-code-for-use-with-Auto-Restarter-on-Mobile-Authentication)
 

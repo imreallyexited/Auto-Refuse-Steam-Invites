@@ -32,7 +32,7 @@ except ImportError:
 
 from steam import guard
 from steam.client import SteamClient
-from steam.enums import EChatEntryType, EFriendRelationship, EResult
+from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, EResult
 from steam.enums.emsg import EMsg
 
 # --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
@@ -41,6 +41,13 @@ def pause_and_exit():
         print("\n" + "="*40)
         input("Program terminated. Press ENTER to exit...")
     sys.exit()
+
+# --- HELPER FUNCTION: READ THE VALUE BELOW A COMMENT IN CONFIG ---
+def setting(name):
+    for comment, value in zip(config, config[1:]):
+        if comment.startswith("//") and name in comment.lower():
+            return "" if value.startswith("//") else value.strip()
+    return ""
 
 print("\n" + "="*40)
 print("   Auto-Refuse-Steam-Invites (Alpha)")
@@ -56,8 +63,8 @@ try:
     # Read config lines
     config = open("config.txt", "r+", encoding="utf-8-sig", errors="replace").read().splitlines()
     
-    # Check if config has enough lines
-    if len(config) < 8:
+    username, password = setting("username"), setting("password")
+    if not username or not password:
         print("ERROR: config.txt file is incomplete or corrupted.")
         print("Please check username, password, and secret fields.")
         pause_and_exit()
@@ -67,22 +74,24 @@ except Exception as e:
     pause_and_exit()
 
 try:
-    secrets = {'shared_secret': config[5], 'identity_secret': config[7]}
-    
-    # Check if secrets are empty
-    if not config[5] or not config[7]:
-        print("WARNING: Shared Secret or Identity Secret appears to be empty.")
+    secrets = {'shared_secret': setting("shared secret")}
+
+    # Check if the secret is empty
+    if not secrets['shared_secret']:
+        print("WARNING: Shared Secret appears to be empty.")
         print("Mobile confirmation might be required for login.")
-    
+
     SA = guard.SteamAuthenticator(secrets)
 except Exception as e:
     print(f"ERROR: Issue with secret keys:\n{e}")
     pause_and_exit()
 
-message = config[9].strip() if len(config) > 9 else ""
+message = setting("message")
 last_replaced = 0
 temporary_friends = set()
 client = SteamClient()
+# Offline would also turn off chat, which the message needs.
+client.persona_state = EPersonaState.Online if setting("online").lower() == "yes" else EPersonaState.Invisible
 
 @client.on("error")
 def handle_error(result):
@@ -188,7 +197,7 @@ try:
         connect()
 
         # Attempt login
-        result = client.login(username=config[1], password=config[3], two_factor_code=SA.get_code())
+        result = client.login(username=username, password=password, two_factor_code=SA.get_code())
 
         if result == EResult.OK:
             logged_in_before = True
