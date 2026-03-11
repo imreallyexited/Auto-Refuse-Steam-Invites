@@ -1,5 +1,6 @@
 import ctypes
 import os
+import re
 import sys
 import time
 
@@ -34,6 +35,10 @@ from steam import guard
 from steam.client import SteamClient
 from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, EResult
 from steam.enums.emsg import EMsg
+
+# Steam is busy, the account itself is fine.
+TEMPORARY_ERRORS = (EResult.Fail, EResult.NoConnection, EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable,
+                    EResult.TryAnotherCM, EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle)
 
 # --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
 def pause_and_exit():
@@ -87,6 +92,15 @@ except Exception as e:
     pause_and_exit()
 
 message = setting("message")
+
+allowed = set()
+for person in filter(None, map(str.strip, setting("never be rejected").split(","))):
+    steam_id = re.search(r"7656119\d{10}", person)
+    if steam_id:
+        allowed.add(int(steam_id.group()))
+    else:
+        print(f"WARNING: '{person}' in the allow list is not a SteamID64.")
+
 last_replaced = 0
 temporary_friends = set()
 client = SteamClient()
@@ -157,6 +171,10 @@ def reject_invite(user):
     except:
         user_id = "Unknown User"
 
+    if user.steam_id in allowed:
+        print(f"\nALLOWED: Invite from {user_id} is left for you.")
+        return
+
     print(f"\nDETECTED: Invite from {user_id}")
     if message:
         send_message(user, user_id)
@@ -210,12 +228,11 @@ try:
         if result in (EResult.InvalidPassword, EResult.TwoFactorCodeMismatch):
             refusals += 1
 
-        if not logged_in_before or refusals == 3:
+        if refusals == 3 or not (logged_in_before or result in TEMPORARY_ERRORS):
             print(f"\nLOGIN FAILED! Error Code: {repr(result)}")
             print("Possible causes:")
             print("1. Invalid username or password.")
             print("2. Invalid Shared Secret (Could not generate 2FA code).")
-            print("3. Steam servers are down.")
             pause_and_exit()
 
         delay = 1800 if result in (EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle) else 60

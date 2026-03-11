@@ -32,10 +32,14 @@ This tool operates as a standalone executable and requires no installation. It i
     * The message in `config.txt` is sent to everyone who invites you.
     * *Note: Steam does not deliver messages to non-friends, so the invite is accepted for a moment and the person is removed right after. Leave the line blank to reject invites without accepting them.*
 
-6.  **Choose Your Status (Optional)**
+6.  **Choose Who Is Never Rejected (Optional)**
+    * Write the SteamID64 (17 digits) of these people in `config.txt`, separated with commas. `steamcommunity.com/profiles/` links work too.
+    * Their invites are left for you to answer.
+
+7.  **Choose Your Status (Optional)**
     * The program does not show you as online while it is running. Write `yes` below the online question in `config.txt` if you want it to.
 
-7.  **Launch**
+8.  **Launch**
     Run the `ARSI.exe` file. The terminal window will open and display the connection status.
 
 ## Retrieving Steam Secrets

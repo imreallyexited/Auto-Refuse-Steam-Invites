@@ -6,5 +6,7 @@ password
 shared_secret
 // Put your message to send to new invites here (the invite is accepted for a moment to deliver it, leave blank to only reject)
 I don't accept friend invites!
+// Put the SteamID64 of people who should never be rejected here (17 digits, separate with commas)
+
 // Show you as online while the program is running? (yes/no)
 no
