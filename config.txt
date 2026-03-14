@@ -8,5 +8,7 @@ shared_secret
 I don't accept friend invites!
 // Put the SteamID64 of people who should never be rejected here (17 digits, separate with commas)
 
+// Block someone after this many invites (0 = never)
+3
 // Show you as online while the program is running? (yes/no)
 no

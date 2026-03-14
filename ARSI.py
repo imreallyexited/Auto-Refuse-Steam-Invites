@@ -1,4 +1,5 @@
 import ctypes
+import io
 import os
 import re
 import sys
@@ -8,8 +9,24 @@ BACKGROUND = "--background" in sys.argv
 
 os.chdir(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)))
 
+class TimedLog(io.TextIOWrapper):
+    line_start = True
+
+    def write(self, text):
+        for line in text.splitlines(True):
+            if self.line_start and line.strip():
+                super().write(time.strftime("[%Y-%m-%d %H:%M:%S] "))
+            super().write(line)
+            self.line_start = line.endswith("\n")
+        return len(text)
+
 if BACKGROUND:
-    sys.stdout = sys.stderr = open("ARSI.log", "w", encoding="utf-8", buffering=1)
+    try:
+        if os.path.getsize("ARSI.log") > 1_000_000:
+            os.replace("ARSI.log", "ARSI.old.log")
+    except OSError:
+        pass
+    sys.stdout = sys.stderr = TimedLog(open("ARSI.log", "ab"), encoding="utf-8", line_buffering=True)
 elif sys.stdout is None:
     # The exe is built without a console so background mode never shows a window.
     ctypes.windll.kernel32.AllocConsole()
@@ -92,6 +109,7 @@ except Exception as e:
     pause_and_exit()
 
 message = setting("message")
+block_after = int(setting("block someone")) if setting("block someone").isdecimal() else 0
 
 allowed = set()
 for person in filter(None, map(str.strip, setting("never be rejected").split(","))):
@@ -163,6 +181,41 @@ def send_message(user, user_id):
     except Exception as e:
         print(f"ERROR: Could not send message. Reason: {e}")
 
+def block(user, user_id, invites):
+    try:
+        # Loaded by name as well.
+        import steam.protobufs.steammessages_player_pb2
+
+        result = EResult(client.friends.block(user))
+        if result == EResult.OK:
+            print(f"ACTION: Blocked {user_id} after {invites} invites.")
+            return True
+        print(f"WARNING: Steam did not block {user_id} ({result.name})")
+    except Exception as e:
+        print(f"ERROR: Could not block. Reason: {e}")
+    return False
+
+def save_invite(user, user_id, result):
+    try:
+        with open("invites.log", "a", encoding="utf-8") as history:
+            # The name goes last, so nobody can fake the other fields with it.
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), result, f"https://steamcommunity.com/profiles/{int(user.steam_id)}",
+                  " ".join(user_id.split()), sep=" | ", file=history)
+    except OSError as e:
+        print(f"ERROR: Could not save the invite. Reason: {e}")
+
+def times_rejected(user):
+    count = 0
+    try:
+        with open("invites.log", encoding="utf-8", errors="replace") as history:
+            for line in history:
+                fields = line.split(" | ", 3)
+                if len(fields) == 4 and fields[2].endswith(f"/{int(user.steam_id)}"):
+                    count = count + 1 if fields[1] == "rejected" else 0
+    except OSError:
+        pass
+    return count
+
 @client.friends.on("friend_invite")
 def reject_invite(user):
     # Try to get username, fallback to Steam ID
@@ -176,13 +229,18 @@ def reject_invite(user):
         return
 
     print(f"\nDETECTED: Invite from {user_id}")
-    if message:
+    invites = times_rejected(user) + 1
+    unwanted = 0 < block_after <= invites
+    if message and not unwanted:
         send_message(user, user_id)
     try:
         client.friends.remove(user)
         print(f"ACTION: Rejected invite from {user_id}")
     except Exception as e:
         print(f"ERROR: Could not reject invite. Reason: {e}")
+
+    blocked = unwanted and block(user, user_id, invites)
+    save_invite(user, user_id, "blocked" if blocked else "rejected")
 
 @client.friends.on("friend_removed")
 def forget_temporary_friend(user):

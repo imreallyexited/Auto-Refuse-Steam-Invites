@@ -36,11 +36,16 @@ This tool operates as a standalone executable and requires no installation. It i
     * Write the SteamID64 (17 digits) of these people in `config.txt`, separated with commas. `steamcommunity.com/profiles/` links work too.
     * Their invites are left for you to answer.
 
-7.  **Choose Your Status (Optional)**
+7.  **Block Repeated Invites (Optional)**
+    * `config.txt` sets after how many invites someone is blocked. Write `0` to never block anyone.
+
+8.  **Choose Your Status (Optional)**
     * The program does not show you as online while it is running. Write `yes` below the online question in `config.txt` if you want it to.
 
-8.  **Launch**
+9.  **Launch**
     Run the `ARSI.exe` file. The terminal window will open and display the connection status.
+
+Every rejected invite is saved to `invites.log` with its time, the profile link and the name.
 
 ## Retrieving Steam Secrets
 If you do not know your Shared Secret, you must extract it from your mobile authenticator device or desktop authenticator application.
