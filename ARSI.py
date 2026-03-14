@@ -53,6 +53,8 @@ from steam.client import SteamClient
 from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, EResult
 from steam.enums.emsg import EMsg
 
+import tray
+
 # Steam is busy, the account itself is fine.
 TEMPORARY_ERRORS = (EResult.Fail, EResult.NoConnection, EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable,
                     EResult.TryAnotherCM, EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle)
@@ -125,6 +127,23 @@ client = SteamClient()
 # Offline would also turn off chat, which the message needs.
 client.persona_state = EPersonaState.Online if setting("online").lower() == "yes" else EPersonaState.Invisible
 
+def stop():
+    print("\nStopped from the tray icon.")
+    # Give people who were accepted for the message time to be removed.
+    for _ in range(200):
+        if not temporary_friends:
+            break
+        time.sleep(0.1)
+    icon.remove()
+    os._exit(0)
+
+def tray_menu():
+    files = [(f"Open {name}", lambda path=os.path.abspath(name): os.startfile(path), False)
+             for name in ("ARSI.log", "invites.log") if os.path.exists(name)]
+    return files + [("Start with Windows", tray.toggle_autostart, tray.starts_with_windows()), ("Stop", stop, False)]
+
+icon = tray.Icon(tray_menu)
+
 @client.on("error")
 def handle_error(result):
     print(f"\nSteam Error: {result}")
@@ -132,6 +151,7 @@ def handle_error(result):
 @client.on("logged_on")
 def handle_logged_on():
     print(f"SUCCESS: Logged in as '{client.user.name}'")
+    icon.status(f"Connected as {client.user.name}")
     print("MODE: Auto-Refuse Invites is ACTIVE.")
     print("-" * 30)
     print("Waiting for invites... (Close window to stop)")
@@ -139,6 +159,7 @@ def handle_logged_on():
 @client.on("disconnected")
 def handle_disconnect():
     print("\nDisconnected from Steam.")
+    icon.status("Reconnecting...")
 
 @client.on(EMsg.ClientLoggedOff)
 def handle_logged_off(msg):
@@ -171,7 +192,7 @@ def send_message(user, user_id):
         reply = client.send_um_and_wait("FriendMessages.SendMessage#1", {
             "steamid": user.steam_id,
             "chat_entry_type": EChatEntryType.ChatMsg,
-            "message": message,
+            "message": message.replace("{name}", user_id),
         })
         result = EResult(reply.header.eresult) if reply else EResult.Timeout
         if result == EResult.OK:

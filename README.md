@@ -29,7 +29,7 @@ This tool operates as a standalone executable and requires no installation. It i
     * *Note: This is required to generate mobile authentication codes automatically. Do not enter your Identity Secret, the program does not need it and it can be used to confirm trades.*
 
 5.  **Set a Message (Optional)**
-    * The message in `config.txt` is sent to everyone who invites you.
+    * The message in `config.txt` is sent to everyone who invites you. `{name}` becomes the name of that person.
     * *Note: Steam does not deliver messages to non-friends, so the invite is accepted for a moment and the person is removed right after. Leave the line blank to reject invites without accepting them.*
 
 6.  **Choose Who Is Never Rejected (Optional)**
@@ -53,10 +53,10 @@ If you do not know your Shared Secret, you must extract it from your mobile auth
 * [Guide: How to retrieve Steam Shared & Identity Secrets](https://github.com/SteamTimeIdler/stidler/wiki/Getting-your-%27shared_secret%27-code-for-use-with-Auto-Restarter-on-Mobile-Authentication)
 
 ## To run in the background
-1.  Create a shortcut to `ARSI.exe`, open its **Properties** and add ` --background` to the end of the **Target** field.
-2.  Press `Win + R`, type `shell:startup` and move the shortcut into the folder that opens.
+1.  Run `ARSI.exe` and right click the shield icon next to the clock.
+2.  Choose **Start with Windows**. The program now starts in the background when you sign in.
 
-No window opens in this mode. The output is written to `ARSI.log` next to the executable. To stop the program, end `ARSI.exe` in Task Manager.
+No window opens in this mode. The output is written to `ARSI.log` next to the executable. Use the same icon to open the logs or to stop the program. `ARSI.exe --background` starts it in this mode without a restart.
 
 ## Roadmap & Future Improvements
 
