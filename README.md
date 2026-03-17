@@ -21,42 +21,37 @@ This tool operates as a standalone executable and requires no installation. It i
     Open the `config.txt` file using any text editor (Notepad, VS Code, etc.).
 
 3.  **Enter Credentials**
-    * Replace `USERNAME_HERE` with your Steam login username.
-    * Replace `PASSWORD_HERE` with your Steam login password.
+    * Replace `USERNAME_HERE` with your Steam login username. The password is asked when the program starts and is never saved.
 
-4.  **Enter Security Secrets (2FA)**
-    * Replace `SHARED_SECRET_HERE` with your Steam Shared Secret.
-    * *Note: This is required to generate mobile authentication codes automatically. Do not enter your Identity Secret, the program does not need it and it can be used to confirm trades.*
-
-5.  **Set a Message (Optional)**
+4.  **Set a Message (Optional)**
     * The message in `config.txt` is sent to everyone who invites you. `{name}` becomes the name of that person.
     * *Note: Steam does not deliver messages to non-friends, so the invite is accepted for a moment and the person is removed right after. Leave the line blank to reject invites without accepting them.*
 
-6.  **Choose Who Is Never Rejected (Optional)**
+5.  **Choose Who Is Never Rejected (Optional)**
     * Write the SteamID64 (17 digits) of these people in `config.txt`, separated with commas. `steamcommunity.com/profiles/` links work too.
     * Their invites are left for you to answer.
 
-7.  **Block Repeated Invites (Optional)**
+6.  **Block Repeated Invites (Optional)**
     * `config.txt` sets after how many invites someone is blocked. Write `0` to never block anyone.
 
-8.  **Choose Your Status (Optional)**
+7.  **Choose Your Status (Optional)**
     * The program does not show you as online while it is running. Write `yes` below the online question in `config.txt` if you want it to.
 
-9.  **Launch**
+8.  **Launch**
     Run the `ARSI.exe` file. The terminal window will open and display the connection status.
 
+9.  **Log In**
+    Enter your Steam password on the first start, then approve the login in the Steam app or type the Steam Guard code.
+
+After that only an encrypted login is kept in `login.dat`, and it works only for your Windows account. You are asked again when it expires. To cancel it, delete the file and remove `Auto-Refuse-Steam-Invites` from your authorized devices in the Steam Guard settings.
+
 Every rejected invite is saved to `invites.log` with its time, the profile link and the name.
-
-## Retrieving Steam Secrets
-If you do not know your Shared Secret, you must extract it from your mobile authenticator device or desktop authenticator application.
-
-* [Guide: How to retrieve Steam Shared & Identity Secrets](https://github.com/SteamTimeIdler/stidler/wiki/Getting-your-%27shared_secret%27-code-for-use-with-Auto-Restarter-on-Mobile-Authentication)
 
 ## To run in the background
 1.  Run `ARSI.exe` and right click the shield icon next to the clock.
 2.  Choose **Start with Windows**. The program now starts in the background when you sign in.
 
-No window opens in this mode. The output is written to `ARSI.log` next to the executable. Use the same icon to open the logs or to stop the program. `ARSI.exe --background` starts it in this mode without a restart.
+No window opens in this mode unless you need to log in again. The output is written to `ARSI.log` next to the executable. Use the same icon to open the logs or to stop the program. `ARSI.exe --background` starts it in this mode without a restart.
 
 ## Roadmap & Future Improvements
 

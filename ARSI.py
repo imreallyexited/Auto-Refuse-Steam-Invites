@@ -2,6 +2,7 @@ import ctypes
 import io
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -48,16 +49,19 @@ try:
 except ImportError:
     pass
 
-from steam import guard
 from steam.client import SteamClient
 from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, EResult
 from steam.enums.emsg import EMsg
 
+import steam_login
+import steam_socket
 import tray
 
 # Steam is busy, the account itself is fine.
 TEMPORARY_ERRORS = (EResult.Fail, EResult.NoConnection, EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable,
                     EResult.TryAnotherCM, EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle)
+# The saved login was cancelled or the password was changed.
+LOGIN_ERRORS = (EResult.InvalidPassword, EResult.AccessDenied, EResult.Expired, EResult.Revoked)
 
 # --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
 def pause_and_exit():
@@ -87,28 +91,40 @@ try:
     # Read config lines
     config = open("config.txt", "r+", encoding="utf-8-sig", errors="replace").read().splitlines()
     
-    username, password = setting("username"), setting("password")
-    if not username or not password:
+    username = setting("username")
+    if not username:
         print("ERROR: config.txt file is incomplete or corrupted.")
-        print("Please check username, password, and secret fields.")
+        print("Please check the username field.")
         pause_and_exit()
+
+    if setting("password"):
+        print("NOTE: The program does not use the password and secrets in config.txt anymore, you should delete them.")
 
 except Exception as e:
     print(f"ERROR: An issue occurred while reading config:\n{e}")
     pause_and_exit()
 
-try:
-    secrets = {'shared_secret': setting("shared secret")}
+def get_token():
+    token = steam_login.load(username)
+    if not token and BACKGROUND:
+        print("Steam login needed, opening a window for it.")
+        program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+        subprocess.call([*program, "--login"])
+        token = steam_login.load(username)
+    elif not token:
+        token = steam_login.ask(username)
 
-    # Check if the secret is empty
-    if not secrets['shared_secret']:
-        print("WARNING: Shared Secret appears to be empty.")
-        print("Mobile confirmation might be required for login.")
+    if not token:
+        print("\nLOGIN FAILED! The login was not completed.")
+        pause_and_exit()
+    return token
 
-    SA = guard.SteamAuthenticator(secrets)
-except Exception as e:
-    print(f"ERROR: Issue with secret keys:\n{e}")
-    pause_and_exit()
+if "--login" in sys.argv:
+    try:
+        get_token()
+    except KeyboardInterrupt:
+        pass
+    sys.exit()
 
 message = setting("message")
 block_after = int(setting("block someone")) if setting("block someone").isdecimal() else 0
@@ -124,6 +140,8 @@ for person in filter(None, map(str.strip, setting("never be rejected").split(","
 last_replaced = 0
 temporary_friends = set()
 client = SteamClient()
+client.connection = steam_socket.WebSocketConnection()
+client.auto_discovery = False
 # Offline would also turn off chat, which the message needs.
 client.persona_state = EPersonaState.Online if setting("online").lower() == "yes" else EPersonaState.Invisible
 
@@ -276,25 +294,21 @@ def remove_temporary_friends():
         elif client.friends[steam_id].relationship != EFriendRelationship.RequestRecipient:
             client.friends.remove(steam_id)
 
-def connect():
-    # login() alone hangs on a silent server and crashes once all servers are marked bad.
-    while not client.channel_secured:
-        client.disconnect()
-        client.cm_servers.clear()
-        if client.connect(retry=3):
-            client.wait_event("channel_secured", timeout=15)
-        else:
-            client.sleep(30)
-
 try:
+    token = get_token()
     logged_in_before = False
     refusals = 0
     while True:
         print("Connecting to Steam servers...")
-        connect()
+        reached = steam_socket.connect(client)
+        if not reached:
+            print("Could not reach Steam. Trying again every 30 seconds...")
+        while not reached:
+            client.sleep(30)
+            reached = steam_socket.connect(client)
 
         # Attempt login
-        result = client.login(username=username, password=password, two_factor_code=SA.get_code())
+        result = steam_login.log_on(client, username, token)
 
         if result == EResult.OK:
             logged_in_before = True
@@ -303,20 +317,21 @@ try:
                 client.wait_event("disconnected")
             continue
 
-        # Steam sometimes refuses correct credentials too.
-        if result in (EResult.InvalidPassword, EResult.TwoFactorCodeMismatch):
+        if result in LOGIN_ERRORS:
+            # Steam sometimes refuses a valid login too.
             refusals += 1
-
-        if refusals == 3 or not (logged_in_before or result in TEMPORARY_ERRORS):
+            if refusals == 3:
+                print("\nSteam does not accept the saved login anymore. Please log in again.")
+                steam_login.forget()
+                token = get_token()
+                refusals = 0
+                continue
+        elif not (logged_in_before or result in TEMPORARY_ERRORS):
             print(f"\nLOGIN FAILED! Error Code: {repr(result)}")
-            print("Possible causes:")
-            print("1. Invalid username or password.")
-            print("2. Invalid Shared Secret (Could not generate 2FA code).")
             pause_and_exit()
 
         delay = 1800 if result in (EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle) else 60
         print(f"Login refused ({result.name}). Trying again in {delay} seconds...")
-        client.disconnect()
         client.sleep(delay)
 
 except KeyboardInterrupt:

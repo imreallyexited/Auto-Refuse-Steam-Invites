@@ -1,5 +1,6 @@
-steam
-gevent
-protobuf
-gevent-eventemitter
-pyinstaller
+steam==1.4.4
+gevent==25.9.1
+protobuf==4.25.3
+gevent-eventemitter==2.1
+websocket-client==1.9.2
+pyinstaller==6.22.3

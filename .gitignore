@@ -21,3 +21,6 @@ config.txt
 
 # Logs with account and invite details
 *.log
+
+# Saved Steam login
+login.dat
