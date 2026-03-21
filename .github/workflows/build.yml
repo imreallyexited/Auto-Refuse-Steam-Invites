@@ -1,0 +1,54 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Test
+        run: python -m unittest discover -s tests -v
+        env:
+          TEST_PATIENCE: 3
+      - name: Build
+        run: pyinstaller --onefile --noconsole --name ARSI ARSI.py
+      - name: Package
+        run: |
+          New-Item package -ItemType Directory
+          Copy-Item dist/ARSI.exe, config.txt, README.md, LICENSE.txt package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ARSI
+          path: package
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ARSI
+          path: package
+      - name: Release
+        run: |
+          Compress-Archive package/* "ARSI-$env:GITHUB_REF_NAME.zip"
+          gh release create $env:GITHUB_REF_NAME "ARSI-$env:GITHUB_REF_NAME.zip" --repo $env:GITHUB_REPOSITORY --title "ARSI $env:GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

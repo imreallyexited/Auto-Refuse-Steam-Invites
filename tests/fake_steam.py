@@ -1,0 +1,603 @@
+"""Runs ARSI.py with the real libraries against a fake Steam on 127.0.0.1.
+
+fake_steam.py <ARSI.py> [options]
+TEST_SCENARIO holds the scenario as JSON, TEST_REPORT is the file for the result.
+Sleeping is 100 times and waiting for answers 10 times faster than normal.
+"""
+import atexit
+import ctypes
+import json
+import os
+import runpy
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+from base64 import b64decode, b64encode, urlsafe_b64encode
+from ctypes import wintypes
+from hashlib import sha1
+from types import SimpleNamespace
+
+os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
+import gevent
+import gevent.monkey
+gevent.monkey.patch_socket()
+gevent.monkey.patch_ssl()
+import requests
+from Cryptodome.Cipher import PKCS1_v1_5
+from Cryptodome.PublicKey import RSA
+from eventemitter import EventEmitter
+from gevent.server import StreamServer
+from steam import webapi
+from steam.core.msg import MsgProto, get_cmsg, get_um
+from steam.enums import EResult
+from steam.enums.emsg import EMsg
+from steam.utils.proto import clear_proto_bit
+
+APP = sys.argv[1]
+FOLDER = os.path.dirname(APP)
+OWN_ID = 76561198000000001
+PENDING, FRIEND, INVITED_BY_US = 2, 3, 4
+KEY = RSA.generate(1024)
+
+scenario = json.loads(os.environ["TEST_SCENARIO"])
+steps = scenario.get("steps", [{}])
+patience = float(os.environ.get("TEST_PATIENCE", 1))
+speed = scenario.get("speed", 100)
+start, tick = time.time(), time.monotonic()
+
+report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
+                              "called", "icon", "menus", "opened")}
+report.update(connections=0, lookups=0, pongs=0)
+
+names = {OWN_ID: "Test Account"}
+relations = {}
+strangers = set()
+tokens = set()
+session = {}
+registry = {}
+window = {}
+clicks = []
+cut_on = scenario.get("cut_on")
+offline_until = start + scenario.get("offline_at_start", 0)
+
+main_greenlet = gevent.getcurrent()
+finished = threading.Lock()
+real_exit, real_sleep, real_wait = os._exit, gevent.sleep, EventEmitter.wait_event
+
+
+def now():
+    return start + (time.monotonic() - tick) * speed
+
+
+def finish(reason, leave=True):
+    if not finished.acquire(blocking=False):
+        return
+    report.update(end=reason, friends=sorted(relations), typed="".join(FakeKeyboard.shown),
+                  console=ctypes.windll.kernel32.GetConsoleWindow())
+    with open(os.environ["TEST_REPORT"], "w", encoding="utf-8") as f:
+        json.dump(report, f)
+    for stream in (sys.stdout, sys.stderr):
+        if stream:
+            stream.flush()
+    if leave:
+        real_exit(0)
+
+
+# Registered first, so it runs after everything the program registers.
+atexit.register(finish, "exit", leave=False)
+
+
+def give_up():
+    time.sleep(scenario.get("deadline", 10) * patience)
+    finish("deadline")
+
+
+def finish_when_done():
+    until = scenario.get("until")
+    while until:
+        real_sleep(0.01)
+        logins = sum(result == "OK" for result, _ in report["logons"])
+        gone = strangers and not strangers & relations.keys()
+        if (logins >= until.get("ok", 0) and len(report["events"]) >= until.get("events", 0)
+                and (gone or not until.get("gone"))):
+            real_sleep(scenario.get("linger", 0.4) * patience)
+            finish("done")
+
+
+# Time
+def fast_sleep(seconds=0, ref=True):
+    if gevent.getcurrent() is main_greenlet and seconds >= 1:
+        report["sleeps"].append(round(seconds))
+    real_sleep(seconds / speed, ref)
+
+
+def fast_wait(self, event, timeout=None, raises=False):
+    return real_wait(self, event, timeout and timeout / 10 * patience, raises)
+
+
+# Web API
+def new_token(days):
+    parts = {"alg": "test"}, {"aud": ["client", "web"], "exp": int(now()) + days * 86400}, {"number": len(tokens)}
+    token = ".".join(urlsafe_b64encode(json.dumps(part).encode()).decode().rstrip("=") for part in parts)
+    tokens.add(token)
+    return token
+
+
+def authentication(method, params):
+    report["auth"].append(method)
+    if method == scenario.get("fail_once"):
+        scenario["fail_once"] = None
+        raise requests.ConnectionError("no network")
+
+    if method == "GetPasswordRSAPublicKey":
+        return "OK", {"publickey_mod": "%x" % KEY.n, "publickey_exp": "%x" % KEY.e, "timestamp": "123"}
+
+    if method == "BeginAuthSessionViaCredentials":
+        password = PKCS1_v1_5.new(KEY).decrypt(b64decode(params.pop("encrypted_password")), b"")
+        report["begin"] = params
+        if (params["account_name"], password) != ("username", b"password"):
+            return scenario.get("begin_result", "InvalidPassword"), {"interval": 5}
+        session.clear()
+        session.update(id="77", started=now())
+        kinds = [{"confirmation_type": kind} for kind in scenario.get("guard", [3, 4])]
+        return "OK", {"client_id": "77", "request_id": "cmVx", "interval": 5, "steamid": str(OWN_ID),
+                      "allowed_confirmations": kinds}
+
+    if method == "UpdateAuthSessionWithSteamGuardCode":
+        assert (params["client_id"], params["steamid"]) == (session["id"], str(OWN_ID)), params
+        report["code_type"] = params["code_type"]
+        session["approved"] = params["code"] == "ABCDE"
+        return scenario.get("code_result", "OK" if session["approved"] else "TwoFactorCodeMismatch"), {}
+
+    assert method == "PollAuthSessionStatus", method
+    assert (params["client_id"], params["request_id"]) == (session["id"], "cmVx"), params
+    if scenario.get("denied"):
+        return "FileNotFound", {}
+    approved = now() - session["started"] >= scenario.get("phone", float("inf"))
+    if approved or session.get("approved") or scenario.get("guard") == [1]:
+        return "OK", {"refresh_token": new_token(200), "access_token": "x", "account_name": "username"}
+    if scenario.get("moves") and session["id"] == "77":
+        session["id"] = "88"
+        return "OK", {"new_client_id": "88"}
+    return "OK", {}
+
+
+def web_api(interface, method, version=1, params=None, caller=None, **kwargs):
+    if interface == "IAuthenticationService":
+        result, reply = authentication(method, params)
+        caller.last_response = SimpleNamespace(headers={"X-eresult": str(int(EResult[result]))})
+        return {"response": reply}
+
+    assert (method, params["cmtype"]) == ("GetCMListForConnect", "websockets"), method
+    report["lookups"] += 1
+    if now() < offline_until:
+        raise requests.ConnectionError("no network")
+    return {"response": {"serverlist": [{"endpoint": "127.0.0.1:%d" % server.server_port}]}}
+
+
+# Steam server
+class Connection:
+    def __init__(self, sock):
+        self.sock = sock
+
+    def read(self, size):
+        data = b""
+        while len(data) < size:
+            part = self.sock.recv(size - len(data))
+            if not part:
+                raise OSError("closed")
+            data += part
+        return data
+
+    def accept(self):
+        request = b""
+        while not request.endswith(b"\r\n\r\n"):
+            request += self.read(1)
+        path, *lines = request.decode().split("\r\n")
+        headers = dict(line.lower().split(": ", 1)[:1] + line.split(": ", 1)[1:] for line in lines if line)
+        assert path == "GET /cmsocket/ HTTP/1.1", path
+        key = headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          b"Sec-WebSocket-Accept: " + b64encode(sha1(key.encode()).digest()) + b"\r\n\r\n")
+
+    def read_frame(self):
+        opcode, size = self.read(2)
+        assert size & 128, "the client has to mask its messages"
+        size &= 127
+        if size == 126:
+            size, = struct.unpack(">H", self.read(2))
+        mask, data = self.read(4), self.read(size)
+        return opcode & 15, bytes(byte ^ mask[i % 4] for i, byte in enumerate(data))
+
+    def read_message(self):
+        while True:
+            opcode, data = self.read_frame()
+            if opcode == 10:
+                report["pongs"] += 1
+            elif opcode == 2:
+                return MsgProto(EMsg(clear_proto_bit(struct.unpack_from("<I", data)[0])), data)
+            else:
+                raise OSError("closed")
+
+    def send_frame(self, opcode, data, more=b""):
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data))
+        self.sock.sendall(bytes([0x80 | opcode]) + size + data + more)
+
+    def send(self, msg):
+        self.send_frame(2, msg.serialize())
+
+    def refuse(self, msg):
+        # Steam packs the answer and closes the connection right away.
+        data, multi = msg.serialize(), MsgProto(EMsg.Multi)
+        multi.body.message_body = struct.pack("<I", len(data)) + data
+        self.send_frame(2, multi.serialize(), more=b"\x88\x02\x03\xe8")
+        self.close()
+
+    def close(self):
+        self.sock.shutdown(2)
+        self.sock.close()
+
+
+def send_relations(connection, incremental, *entries):
+    msg = MsgProto(EMsg.ClientFriendsList)
+    msg.body.bincremental = incremental
+    for steam_id, relation in entries:
+        msg.body.friends.add(ulfriendid=steam_id, efriendrelationship=relation)
+    connection.send(msg)
+
+
+def change_relation(connection, steam_id, relation):
+    if relation:
+        relations[steam_id] = relation
+    else:
+        relations.pop(steam_id, None)
+    send_relations(connection, True, (steam_id, relation))
+
+
+def cut(connection, moment):
+    """Steam handled the request, but the connection drops before the answer arrives."""
+    global cut_on, offline_until
+    if cut_on != moment:
+        return False
+    cut_on, offline_until = None, now() + scenario.get("cut_offline", 0)
+    connection.close()
+    return True
+
+
+def service_reply(connection, request, result):
+    name = request.header.target_job_name
+    msg = MsgProto(EMsg.ServiceMethodResponse)
+    msg.header.jobid_target, msg.header.target_job_name = request.header.jobid_source, name
+    msg.header.eresult = result if isinstance(result, int) else EResult[result]
+    msg.body = get_um(name, response=True)()
+    if name == "Player.IgnoreFriend#1":
+        msg.body.friend_relationship = 5
+    connection.send(msg)
+
+
+def send_other_invites(connection, friend):
+    trade = MsgProto(EMsg.EconTrading_InitiateTradeProposed)
+    trade.body = get_cmsg(EMsg.EconTrading_InitiateTradeRequest)()
+    trade.body.trade_request_id, trade.body.other_steamid = 1, friend
+    offers = MsgProto(EMsg.ClientUserNotifications)
+    offers.body.notifications.add(user_notification_type=1, count=3)
+    chat = MsgProto(EMsg.ClientChatInvite)
+    chat.body.steam_id_invited, chat.body.steam_id_patron = OWN_ID, friend
+    game = MsgProto(EMsg.ClientFriendMsgIncoming)
+    game.body.steamid_from, game.body.chat_entry_type, game.body.message = friend, 3, b"game invite"
+    lobby = MsgProto(EMsg.ClientInviteToGame)
+    lobby.body.steam_id_dest, lobby.body.steam_id_src, lobby.body.connect_string = OWN_ID, friend, "+connect test"
+    for msg in (trade, offers, chat, game, lobby):
+        connection.send(msg)
+
+
+def after_login(connection, step):
+    global offline_until
+    try:
+        for steam_id, _ in step.get("befriend", []):
+            while ["remove", steam_id] not in report["events"]:
+                real_sleep(0.01)
+            real_sleep(0.05)
+            change_relation(connection, steam_id, FRIEND)
+        for steam_id, _ in step.get("own_invites", []):
+            real_sleep(0.05)
+            change_relation(connection, steam_id, FRIEND)
+        if "other_invites" in step:
+            send_other_invites(connection, step["other_invites"])
+        if "kick" in step:
+            real_sleep(step["kick"] / speed)
+            msg = MsgProto(EMsg.ClientLoggedOff)
+            msg.body.eresult = EResult[step["reason"]]
+            connection.send(msg)
+            real_sleep(0.05)
+            connection.close()
+        elif "drop" in step:
+            real_sleep(step["drop"] / speed)
+            offline_until = now() + step.get("offline", 0)
+            connection.close()
+    except OSError:
+        pass
+
+
+def answer_login(connection, step, body):
+    known = body.account_name == "username" and body.access_token in tokens and not body.password
+    result = EResult[step.get("logon", "OK" if known else "InvalidPassword")]
+    report["logons"].append([result.name, round(now() - start)])
+    if "late" in step:
+        real_sleep(step["late"] / 10 * patience)
+
+    msg = MsgProto(EMsg.ClientLogOnResponse)
+    msg.header.steamid, msg.header.client_sessionid = OWN_ID, 1
+    msg.body.eresult, msg.body.heartbeat_seconds = result, 9
+    if "press_enter" in scenario:
+        threading.Thread(target=press_enter, args=(scenario["press_enter"],), daemon=True).start()
+    if result != EResult.OK:
+        connection.refuse(msg)
+        return
+
+    connection.send(msg)
+    if "ping" in step:
+        connection.send_frame(9, b"still there?")
+    for key, relation in (("friends", FRIEND), ("invites", PENDING), ("own_invites", INVITED_BY_US)):
+        for steam_id, name in step.get(key, []):
+            names[steam_id] = name
+            relations.setdefault(steam_id, relation)
+            if key == "invites":
+                strangers.add(steam_id)
+    groups = [(group, PENDING) for group in step.get("group_invites", [])]
+    send_relations(connection, False, *relations.items(), *groups)
+    for steam_id in step.get("withdraw", []):
+        change_relation(connection, steam_id, 0)
+    gevent.spawn(after_login, connection, step)
+
+
+def answer_add(connection, steam_id, result, job):
+    # Steam needs a moment, messages are refused until then.
+    real_sleep(3 / speed)
+    try:
+        if cut(connection, "add_lost"):
+            return
+        relation = FRIEND if relations.get(steam_id) in (PENDING, FRIEND) else INVITED_BY_US
+        if result == EResult.OK:
+            relations[steam_id] = relation
+            if relation == INVITED_BY_US:
+                report["outgoing"].append(steam_id)
+        if cut(connection, "add"):
+            return
+        msg = MsgProto(EMsg.ClientAddFriendResponse)
+        msg.header.jobid_target = job
+        msg.body.eresult, msg.body.steam_id_added = result, steam_id
+        connection.send(msg)
+        if result == EResult.OK:
+            change_relation(connection, steam_id, relation)
+    except OSError:
+        pass
+
+
+def answer(connection, step, msg):
+    if msg.msg.name not in report["sent"]:
+        report["sent"].append(msg.msg.name)
+
+    if msg.msg == EMsg.ClientLogon:
+        answer_login(connection, step, msg.body)
+
+    elif msg.msg == EMsg.ClientChangeStatus:
+        report["status"] = msg.body.persona_state
+
+    elif msg.msg == EMsg.ClientRequestFriendData:
+        reply = MsgProto(EMsg.ClientPersonaState)
+        for steam_id in msg.body.friends:
+            reply.body.friends.add(friendid=steam_id, player_name=names.get(steam_id, ""), persona_state=1)
+        connection.send(reply)
+
+    elif msg.msg == EMsg.ClientAddFriend:
+        report["events"].append(["add", msg.body.steamid_to_add])
+        gevent.spawn(answer_add, connection, msg.body.steamid_to_add, EResult[scenario.get("add_result", "OK")],
+                     msg.header.jobid_source)
+
+    elif msg.msg == EMsg.ClientRemoveFriend:
+        report["events"].append(["remove", msg.body.friendid])
+        relations.pop(msg.body.friendid, None)
+        if not cut(connection, "remove"):
+            change_relation(connection, msg.body.friendid, 0)
+
+    elif msg.msg == EMsg.ServiceMethodCallFromClient:
+        name = msg.header.target_job_name
+        body = get_um(name)()
+        body.ParseFromString(msg.payload)
+        if name == "Player.IgnoreFriend#1":
+            report["events"].append(["block", body.steamid])
+            service_reply(connection, msg, scenario.get("block_result", "OK"))
+            return
+        assert name == "FriendMessages.SendMessage#1", name
+        report["events"].append(["message", body.steamid, body.message, body.chat_entry_type])
+        allowed = relations.get(body.steamid) == FRIEND
+        result = scenario.get("message_result", "OK" if allowed else "AccessDenied")
+        if result == "OK":
+            report["delivered"].append([body.steamid, body.message])
+        if not cut(connection, "message") and result != "none":
+            service_reply(connection, msg, result)
+
+
+def serve(sock, address):
+    step = steps[min(report["connections"], len(steps) - 1)]
+    report["connections"] += 1
+    connection = Connection(sock)
+    try:
+        while step.get("no_handshake"):
+            connection.read(1)
+        connection.accept()
+        hello = struct.pack("<II", 9805 | 0x80000000, 0) + b"\x08\xac\x80\x04"
+        assert connection.read_frame() == (2, hello), "ClientHello has to come first"
+        while step.get("silent"):
+            connection.read_frame()
+        while True:
+            answer(connection, step, connection.read_message())
+    except OSError:
+        pass
+    except Exception as e:
+        report["errors"].append(repr(e))
+
+
+# Keyboard
+class FakeKeyboard:
+    keys = list(scenario.get("keys", ""))
+    shown = []
+
+    def kbhit(self):
+        return bool(self.keys)
+
+    def getwch(self):
+        if not self.keys:
+            finish("waiting for a key")
+        return self.keys.pop(0)
+
+    def putwch(self, char):
+        self.shown.append(char)
+
+
+class KeyEvent(ctypes.Structure):
+    _fields_ = [("down", wintypes.BOOL), ("repeat", wintypes.WORD), ("key", wintypes.WORD),
+                ("scan", wintypes.WORD), ("char", wintypes.WCHAR), ("state", wintypes.DWORD)]
+
+
+class InputRecord(ctypes.Structure):
+    _fields_ = [("type", wintypes.WORD), ("event", KeyEvent)]
+
+
+def press_enter(delay):
+    """Presses Enter in the console window that the program opened itself."""
+    time.sleep(delay)
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.WriteConsoleInputW.argtypes = [wintypes.HANDLE, ctypes.POINTER(InputRecord), wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+    console = kernel32.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
+    for down in (1, 0):
+        record = InputRecord(1, KeyEvent(down, 1, 13, 28, "\r", 0))
+        kernel32.WriteConsoleInputW(console, ctypes.byref(record), 1, ctypes.byref(wintypes.DWORD()))
+
+
+# Tray icon, nothing appears on the screen
+def fake_notify(operation, data):
+    data = data._obj
+    report["icon"].append([("add", "modify", "delete")[operation], data.szTip])
+    window.update(handle=data.hWnd, message=data.uCallbackMessage)
+    return 1
+
+
+def fake_popup(menu, flags, x, y, reserved, handle, rect):
+    """Reads the menu and chooses the next item of the scenario instead of showing it."""
+    user32, text = ctypes.windll.user32, ctypes.create_unicode_buffer(200)
+    menu, by_position, items = wintypes.HMENU(menu), 0x400, {}
+    for position in range(user32.GetMenuItemCount(menu)):
+        user32.GetMenuStringW(menu, position, text, 200, by_position)
+        checked = bool(user32.GetMenuState(menu, position, by_position) & 8)
+        items[text.value] = user32.GetMenuItemID(menu, position), checked
+    report["menus"].append([[name, checked] for name, (_, checked) in items.items()])
+    wanted = clicks.pop(0)
+    if wanted in items:
+        post_message(0x111, items[wanted][0])
+    return 1
+
+
+def post_message(message, wparam=0, lparam=0):
+    ctypes.windll.user32.PostMessageW(wintypes.HWND(window["handle"]), wintypes.UINT(message),
+                                      wintypes.WPARAM(wparam), wintypes.LPARAM(lparam))
+
+
+def click():
+    for step in scenario["clicks"]:
+        while len(report["events"]) < step.get("events", 0) or ["OK"] not in [login[:1] for login in report["logons"]]:
+            real_sleep(0.005)
+        real_sleep(step.get("after", 0.2 * patience))
+        if "broadcast" in step:
+            post_message(ctypes.windll.user32.RegisterWindowMessageW(step["broadcast"]))
+        else:
+            clicks.append(step["item"])
+            post_message(window["message"], lparam=0x205)
+        real_sleep(0.2 * patience)
+        report["registry"] = dict(registry)
+
+
+class FakeRegistry:
+    HKEY_CURRENT_USER, REG_SZ = "HKCU", 1
+
+    class OpenKey:
+        def __init__(self, root, path):
+            assert (root, path) == ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Run"), (root, path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *error):
+            pass
+
+    CreateKey = OpenKey
+
+    def QueryValueEx(self, key, name):
+        if name not in registry:
+            raise FileNotFoundError(name)
+        return registry[name], self.REG_SZ
+
+    def SetValueEx(self, key, name, reserved, kind, value):
+        registry[name] = value
+
+    def DeleteValue(self, key, name):
+        del registry[name]
+
+
+def fake_exit(code):
+    finish("stopped", leave=False)
+    real_exit(code)
+
+
+def fake_call(command):
+    report["called"].append(command)
+    if scenario.get("login_window"):
+        steam_login.save("username", new_token(200))
+    return 0
+
+
+gevent.sleep, EventEmitter.wait_event, time.time = fast_sleep, fast_wait, now
+webapi.get = webapi.post = web_api
+os._exit, os.startfile, subprocess.call = fake_exit, lambda path: report["opened"].append(os.path.basename(path)), fake_call
+if scenario.get("without_message_module"):
+    sys.modules["steam.protobufs.steammessages_friendmessages_pb2"] = None
+
+sys.path.insert(0, FOLDER)
+import steam_login
+import steam_socket
+import tray
+
+steam_socket.URL, steam_socket.TIMEOUT = "ws://{}:{}/cmsocket/", patience
+steam_login.msvcrt = FakeKeyboard()
+tray.winreg = FakeRegistry()
+tray.shell32.Shell_NotifyIconW = (lambda *args: 0) if scenario.get("no_tray") else fake_notify
+tray.user32.TrackPopupMenu = fake_popup
+tray.user32.SetForegroundWindow = lambda handle: 1
+
+folder = os.getcwd()
+os.chdir(FOLDER)
+if scenario.get("saved_login", True):
+    steam_login.save(scenario.get("saved_for", "username"), new_token(scenario.get("days", 200)))
+else:
+    tokens.add(steam_login.load("username"))
+os.chdir(folder)
+
+server = StreamServer(("127.0.0.1", 0), serve)
+server.start()
+gevent.spawn(finish_when_done)
+if "clicks" in scenario:
+    gevent.spawn(click)
+threading.Thread(target=give_up, daemon=True).start()
+if "ctrl_c" in scenario:
+    threading.Timer(scenario["ctrl_c"] * patience, signal.raise_signal, (signal.SIGINT,)).start()
+
+sys.argv = sys.argv[1:]
+runpy.run_path(APP, run_name="__main__")

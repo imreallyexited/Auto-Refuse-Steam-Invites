@@ -53,6 +53,13 @@ Every rejected invite is saved to `invites.log` with its time, the profile link 
 
 No window opens in this mode unless you need to log in again. The output is written to `ARSI.log` next to the executable. Use the same icon to open the logs or to stop the program. `ARSI.exe --background` starts it in this mode without a restart.
 
+## Building from Source
+1.  Install Python 3.13 and run `pip install -r requirements.txt`.
+2.  Start the program with `python ARSI.py`, or build the executable with `pyinstaller --onefile --noconsole --name ARSI ARSI.py`.
+3.  Run the tests with `python -m unittest discover -s tests`. They use a fake Steam server and never connect to the real one.
+
+Every push to `main` is tested and built on GitHub. Pushing a tag such as `v1.1` also publishes the executable on the Releases page.
+
 ## Roadmap & Future Improvements
 
 The current release (Alpha) is focused on core functionality and stability. The following features are planned for upcoming updates to enhance usability and filtering capabilities:
