@@ -11,10 +11,10 @@ import os
 import runpy
 import signal
 import struct
-import subprocess
 import sys
 import threading
 import time
+import tkinter
 from base64 import b64decode, b64encode, urlsafe_b64encode
 from ctypes import wintypes
 from hashlib import sha1
@@ -45,11 +45,12 @@ KEY = RSA.generate(1024)
 scenario = json.loads(os.environ["TEST_SCENARIO"])
 steps = scenario.get("steps", [{}])
 patience = float(os.environ.get("TEST_PATIENCE", 1))
-speed = scenario.get("speed", 100)
+# "even" makes sleeping exactly as fast as waiting for answers.
+speed = 10 / patience if scenario.get("even") else scenario.get("speed", 100)
 start, tick = time.time(), time.monotonic()
 
 report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
-                              "called", "icon", "menus", "opened")}
+                              "icon", "menus", "opened", "form", "settings")}
 report.update(connections=0, lookups=0, pongs=0)
 
 names = {OWN_ID: "Test Account"}
@@ -72,22 +73,20 @@ def now():
     return start + (time.monotonic() - tick) * speed
 
 
-def finish(reason, leave=True):
+def finish(reason):
     if not finished.acquire(blocking=False):
         return
-    report.update(end=reason, friends=sorted(relations), typed="".join(FakeKeyboard.shown),
-                  console=ctypes.windll.kernel32.GetConsoleWindow())
+    report.update(end=reason, friends=sorted(relations), console=ctypes.windll.kernel32.GetConsoleWindow())
     with open(os.environ["TEST_REPORT"], "w", encoding="utf-8") as f:
         json.dump(report, f)
     for stream in (sys.stdout, sys.stderr):
         if stream:
             stream.flush()
-    if leave:
-        real_exit(0)
+    real_exit(0)
 
 
-# Registered first, so it runs after everything the program registers.
-atexit.register(finish, "exit", leave=False)
+# Python hangs in a normal exit while the windows have their own thread.
+atexit.register(finish, "normal exit")
 
 
 def give_up():
@@ -115,6 +114,9 @@ def fast_sleep(seconds=0, ref=True):
 
 
 def fast_wait(self, event, timeout=None, raises=False):
+    if event == "log_out":
+        report["sleeps"].append(timeout)
+        return real_wait(self, event, timeout / speed, raises)
     return real_wait(self, event, timeout and timeout / 10 * patience, raises)
 
 
@@ -262,7 +264,7 @@ def cut(connection, moment):
     global cut_on, offline_until
     if cut_on != moment:
         return False
-    cut_on, offline_until = None, now() + scenario.get("cut_offline", 0)
+    cut_on, offline_until = None, now() + scenario.get("cut_offline", 0) * patience
     connection.close()
     return True
 
@@ -442,21 +444,62 @@ def serve(sock, address):
         report["errors"].append(repr(e))
 
 
-# Keyboard
-class FakeKeyboard:
-    keys = list(scenario.get("keys", ""))
-    shown = []
+# Windows, the widgets are real but never shown
+def fill(field, text):
+    field.delete(0, "end")
+    field.insert(0, text)
 
-    def kbhit(self):
-        return bool(self.keys)
 
-    def getwch(self):
-        if not self.keys:
-            finish("waiting for a key")
-        return self.keys.pop(0)
+def fake_turn_to(form, page, *args, **kwargs):
+    """Writes down what the login window says and answers with the next part of the scenario."""
+    real_turn_to(form, page, *args, **kwargs)
+    note = form.note.cget("text")
+    report["form"].append(note if page == form.account or note else form.instructions.cget("text"))
+    report["hidden"] = form.fields[1].cget("show") == "*" and not form.fields[1].get()
+    if scenario.get("form") and not form.button.instate(["disabled"]):
+        windows.root.after(10, answer_form, form, scenario["form"].pop(0))
 
-    def putwch(self, char):
-        self.shown.append(char)
+
+def answer_form(form, answer):
+    if answer is None:
+        form.close()
+        return
+    fields = form.fields if form.page == form.account else [form.code]
+    for field, text in zip(fields, answer, strict=True):
+        fill(field, text)
+    form.button.invoke()
+
+
+def fake_open_settings(*args):
+    real_open_settings(*args)
+    windows.root.after(10, use_settings, windows.settings, scenario["settings"].pop(0))
+
+
+def use_settings(window, changes):
+    """Changes the settings like a person would and presses a button."""
+    if "message" in changes:
+        fill(window.message, changes["message"])
+    if "people" in changes:
+        window.people.delete("1.0", "end")
+        window.people.insert("1.0", changes["people"])
+    for name in ("block", "online", "autostart"):
+        if name in changes and changes[name] != window.checked(name):
+            next(widget for widget in descendants(window.top) if widget.winfo_class() == "TCheckbutton"
+                 and str(widget.cget("variable")) == name).invoke()
+    if "limit" in changes:
+        fill(window.limit, changes["limit"])
+    report["settings"].append([window.message.get(), window.people.get("1.0", "end-1c"), window.limit.get(),
+                               window.limit.instate(["!disabled"]), window.checked("online"), window.checked("autostart")])
+    buttons = {widget.cget("text"): widget for widget in descendants(window.top) if widget.winfo_class() == "TButton"}
+    if changes.get("press", "Save"):
+        buttons[changes.get("press", "Save")].invoke()
+    report["problem"] = window.problem.cget("text") if window.top.winfo_exists() else None
+
+
+def descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from descendants(child)
 
 
 class KeyEvent(ctypes.Structure):
@@ -513,7 +556,8 @@ def post_message(message, wparam=0, lparam=0):
 
 def click():
     for step in scenario["clicks"]:
-        while len(report["events"]) < step.get("events", 0) or ["OK"] not in [login[:1] for login in report["logons"]]:
+        while len(report["events"]) < step.get("events", 0) or not (
+                step.get("offline") or "OK" in [name for name, _ in report["logons"]]):
             real_sleep(0.005)
         real_sleep(step.get("after", 0.2 * patience))
         if "broadcast" in step:
@@ -521,7 +565,7 @@ def click():
         else:
             clicks.append(step["item"])
             post_message(window["message"], lparam=0x205)
-        real_sleep(0.2 * patience)
+        real_sleep(0.3 * patience)
         report["registry"] = dict(registry)
 
 
@@ -553,20 +597,13 @@ class FakeRegistry:
 
 
 def fake_exit(code):
-    finish("stopped", leave=False)
-    real_exit(code)
-
-
-def fake_call(command):
-    report["called"].append(command)
-    if scenario.get("login_window"):
-        steam_login.save("username", new_token(200))
-    return 0
+    finish("exit" if code == 0 else "exit code %s" % code)
 
 
 gevent.sleep, EventEmitter.wait_event, time.time = fast_sleep, fast_wait, now
 webapi.get = webapi.post = web_api
-os._exit, os.startfile, subprocess.call = fake_exit, lambda path: report["opened"].append(os.path.basename(path)), fake_call
+os._exit, os.startfile = fake_exit, lambda path: report["opened"].append(os.path.basename(path))
+tkinter.Wm.deiconify = lambda window: None
 if scenario.get("without_message_module"):
     sys.modules["steam.protobufs.steammessages_friendmessages_pb2"] = None
 
@@ -574,9 +611,11 @@ sys.path.insert(0, FOLDER)
 import steam_login
 import steam_socket
 import tray
+import windows
 
 steam_socket.URL, steam_socket.TIMEOUT = "ws://{}:{}/cmsocket/", patience
-steam_login.msvcrt = FakeKeyboard()
+real_turn_to, real_open_settings = windows.Login.turn_to, windows.open_settings
+windows.Login.turn_to, windows.open_settings = fake_turn_to, fake_open_settings
 tray.winreg = FakeRegistry()
 tray.shell32.Shell_NotifyIconW = (lambda *args: 0) if scenario.get("no_tray") else fake_notify
 tray.user32.TrackPopupMenu = fake_popup
@@ -597,7 +636,11 @@ if "clicks" in scenario:
     gevent.spawn(click)
 threading.Thread(target=give_up, daemon=True).start()
 if "ctrl_c" in scenario:
-    threading.Timer(scenario["ctrl_c"] * patience, signal.raise_signal, (signal.SIGINT,)).start()
+    # gevent loses it when it arrives at a bad moment, people press it again then.
+    for number in range(4):
+        timer = threading.Timer((scenario["ctrl_c"] + number / 2) * patience, signal.raise_signal, (signal.SIGINT,))
+        timer.daemon = True
+        timer.start()
 
 sys.argv = sys.argv[1:]
 runpy.run_path(APP, run_name="__main__")

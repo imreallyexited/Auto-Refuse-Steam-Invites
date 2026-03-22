@@ -1,0 +1,71 @@
+import os
+import re
+
+FILE = "config.txt"
+# Words that find the comment above a value, the comment and the value in a new file.
+OPTIONS = {
+    "username": ("username", "Put your Steam username here:", ""),
+    "message": ("message", "Put your message to send to new invites here ({name} becomes their name, the invite is "
+                "accepted for a moment to deliver it, leave blank to only reject)", "I don't accept friend invites!"),
+    "allowed": ("never be rejected", "Put the SteamID64 of people who should never be rejected here (17 digits, separate "
+                "with commas)", ""),
+    "block_after": ("block someone", "Block someone after this many invites (0 = never)", "3"),
+    "online": ("online", "Show you as online while the program is running? (yes/no)", "no"),
+}
+
+def read():
+    if not os.path.exists(FILE):
+        return []
+    with open(FILE, "rb") as f:
+        data = f.read()
+    try:
+        return data.decode("utf-8-sig").splitlines()
+    except UnicodeDecodeError:
+        return data.decode("mbcs", "replace").splitlines()
+
+def find(lines, words):
+    """Returns the index of the line below the comment with these words."""
+    return next((i for i, line in enumerate(lines, 1) if line.startswith("//") and words in line.lower()), None)
+
+def has_value(lines, index):
+    return index is not None and index < len(lines) and not lines[index].startswith("//")
+
+def value(lines, words):
+    index = find(lines, words)
+    return lines[index].strip() if has_value(lines, index) else ""
+
+def load():
+    lines = read()
+    values = {name: value(lines, words) if lines else default for name, (words, _, default) in OPTIONS.items()}
+    values["allowed"] = [" ".join(person.split()) for person in values["allowed"].split(",") if person.strip()]
+    values["block_after"] = int(values["block_after"]) if values["block_after"].isdecimal() else 0
+    values["online"] = values["online"].lower() == "yes"
+    return values
+
+def save(**changes):
+    lines = read()
+    if not lines:
+        changes = {**load(), **changes}
+    for name, new in changes.items():
+        words, comment, _ = OPTIONS[name]
+        if isinstance(new, bool):
+            new = "yes" if new else "no"
+        elif isinstance(new, list):
+            new = ", ".join(new)
+        new = " ".join(str(new).splitlines())
+        # It would be taken for a comment.
+        new = " " + new if new.startswith("//") else new
+
+        index = find(lines, words)
+        if index is None:
+            lines.append("// " + comment)
+            index = len(lines)
+        lines[index:index + has_value(lines, index)] = [new]
+
+    with open(FILE + ".new", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(FILE + ".new", FILE)
+
+def steam_id(person):
+    found = re.search(r"(?<!\d)76561[12]\d{11}(?!\d)", person)
+    return int(found.group()) if found else None

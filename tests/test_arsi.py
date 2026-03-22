@@ -41,7 +41,7 @@ class ArsiTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.app = self.dir / "app"
         self.app.mkdir()
-        for path in (*PROGRAM.glob("*.py"), PROGRAM / "config.txt"):
+        for path in (*PROGRAM.glob("*.py"), PROGRAM / "config.txt", PROGRAM / "ARSI.ico"):
             shutil.copy(path, self.app)
         self.configure(username="username", message="I don't accept friend invites!", allowed="", block="3", online="no")
 
@@ -113,107 +113,128 @@ class Login(ArsiTest):
 
 class SavedLogin(ArsiTest):
     first = dict(saved_login=False, until={"ok": 1})
-
-    def files(self):
-        return b"".join(path.read_bytes() for path in self.app.iterdir() if path.is_file())
+    account = ["username", "password"]
+    hint = "The password is sent to Steam and never saved."
+    phone_or_code = "Approve the login in the Steam app on your phone, or type the code it shows."
 
     def test_first_start_asks_once_and_saves_the_login(self):
-        self.run_app(keys="password\r", phone=10, **self.first)
+        self.run_app(form=[self.account], phone=10, **self.first)
         self.assertEqual((self.report["end"], self.logons), ("done", ["OK"]))
-        self.assertIn("Steam password for username (it is not saved): ", self.out)
-        self.assertIn("Approve the login in the Steam app on your phone or type its code here:", self.out)
+        self.assertEqual(self.report["form"], [self.hint, self.phone_or_code])
         self.run_app(**self.first)
         self.assertEqual((self.report["end"], self.report["auth"], self.logons), ("done", [], ["OK"]))
 
-    def test_password_is_masked_and_never_written(self):
-        self.run_app(keys="pasx\bsword\r", phone=5, **self.first)
+    def test_first_start_without_a_config_file(self):
+        shipped = (PROGRAM / "config.txt").read_text(encoding="utf-8")
+        (self.app / "config.txt").unlink()
+        self.run_app(form=[self.account], phone=5, **self.first)
         self.assertEqual(self.logons, ["OK"])
-        self.assertEqual(self.report["typed"], "****\b \b*****")
-        self.assertNotIn("password", self.out.replace("Steam password for", ""))
-        self.assertNotIn(b"eyJ", self.files() + self.out.encode())
+        expected = shipped.replace("username here:\n", "username here:\nusername", 1)
+        self.assertEqual((self.app / "config.txt").read_text(encoding="utf-8").split(), expected.split())
+
+    def test_another_account_name_is_saved(self):
+        self.configure(username="someone")
+        self.run_app(form=[self.account], phone=5, **self.first)
+        self.assertEqual(self.logons, ["OK"])
+        self.assertEqual((self.app / "config.txt").read_text(encoding="utf-8").splitlines()[1], "username")
+
+    def test_password_is_masked_and_never_written(self):
+        self.run_app(form=[self.account], phone=5, **self.first)
+        self.assertEqual((self.logons, self.report["hidden"]), (["OK"], True))
+        written = b"".join(path.read_bytes() for path in self.app.iterdir() if path.suffix in (".txt", ".dat", ".log"))
+        for secret in (b"password", b"eyJ"):
+            self.assertNotIn(secret, written + self.out.encode())
 
     def test_steam_is_told_what_is_logging_in(self):
-        self.run_app(keys="password\r", phone=5, **self.first)
+        self.run_app(form=[self.account], phone=5, **self.first)
         self.assertEqual(self.report["begin"], {
             "account_name": "username", "encryption_timestamp": "123", "persistence": 1, "platform_type": 1,
             "website_id": "Community", "device_friendly_name": "Auto-Refuse-Steam-Invites"})
 
     def test_code_can_be_typed_instead(self):
-        for guard, kind in (([3, 4], 3), ([3], 3), ([2], 2)):
+        for guard, kind, text in (([3, 4], 3, self.phone_or_code), ([3], 3, "Type the code from the Steam app on your phone."),
+                                  ([2], 2, "Type the code that Steam sent to your e-mail.")):
             with self.subTest(guard):
-                self.run_app(keys="password\rabcde\r", guard=guard, **self.first)
+                self.run_app(form=[self.account, [" abcde "]], guard=guard, **self.first)
                 self.assertEqual((self.logons, self.report["code_type"]), (["OK"], kind))
+                self.assertEqual(self.report["form"], [self.hint, text])
                 (self.app / "login.dat").unlink()
 
     def test_account_without_steam_guard(self):
-        self.run_app(keys="password\r", guard=[1], **self.first)
-        self.assertEqual(self.logons, ["OK"])
+        self.run_app(form=[self.account], guard=[1], **self.first)
+        self.assertEqual((self.logons, self.report["form"]), (["OK"], [self.hint]))
 
     def test_wrong_password_and_code_can_be_corrected(self):
-        self.run_app(keys="wrong\rpassword\rZZZZZ\rABCDE\r", **self.first)
+        self.run_app(form=[["username", "wrong"], self.account, ["ZZZZZ"], ["ABCDE"]], **self.first)
         self.assertEqual(self.logons, ["OK"])
-        self.assertIn("Steam refused the login (InvalidPassword).", self.out)
-        self.assertIn("Steam refused the code (TwoFactorCodeMismatch). Try again:", self.out)
+        self.assertEqual(self.report["form"], [self.hint, "Wrong account name or password.", self.phone_or_code,
+                                               "Wrong code. Try again."])
+
+    def test_empty_fields_are_not_sent(self):
+        self.run_app(form=[["username", ""]], deadline=2, **self.first)
+        self.assertEqual((self.report["end"], self.report["auth"]), ("deadline", []))
 
     def test_code_typed_after_approving_on_the_phone(self):
-        self.run_app(keys="password\rABCDE\r", code_result="DuplicateRequest", **self.first)
-        self.assertEqual(self.logons, ["OK"])
-        self.assertNotIn("Steam refused", self.out)
+        self.run_app(form=[self.account, ["ABCDE"]], code_result="DuplicateRequest", **self.first)
+        self.assertEqual((self.logons, len(self.report["form"])), (["OK"], 2))
 
     def test_follows_steam_when_the_session_moves(self):
-        self.run_app(keys="password\r", phone=30, moves=True, **self.first)
+        self.run_app(form=[self.account], phone=30, moves=True, **self.first)
         self.assertEqual((self.logons, self.report["errors"]), (["OK"], []))
 
-    def test_arrow_keys_do_not_end_up_in_the_password(self):
-        self.run_app(keys="pass\xe0Kword\r", phone=5, **self.first)
-        self.assertEqual(self.logons, ["OK"])
+    def test_closing_the_window_stops_the_program(self):
+        for answers in ([None], [self.account, None]):
+            with self.subTest(answers):
+                self.run_app(form=answers, **self.first)
+                self.assertEqual((self.report["end"], self.report["connections"], self.err), ("exit", 0, ""))
+                self.assertIn("LOGIN FAILED!", self.out)
+                self.assertFalse((self.app / "login.dat").exists())
 
-    def test_ctrl_c_cancels_the_login(self):
-        self.run_app(keys="pass\x03", saved_login=False)
+    def test_ctrl_c_works_while_the_window_is_open(self):
+        self.run_app(ctrl_c=1.5, saved_login=False)
         self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 0))
         self.assertIn("Stopped by user.", self.out)
-        self.run_app("--login", keys="pass\x03", saved_login=False)
-        self.assertEqual((self.report["end"], self.err), ("exit", ""))
 
-    def test_login_denied_on_the_phone_and_cancelled(self):
-        self.run_app(keys="password\r\r", guard=[4], denied=True, **self.first)
+    def test_login_denied_on_the_phone(self):
+        self.run_app(form=[self.account, None], guard=[4], denied=True, **self.first)
+        self.assertEqual(self.report["form"], [self.hint, "Approve the login in the Steam app on your phone.",
+                                               "The login was denied or took too long. Try again."])
         self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 0))
-        self.assertIn("The login was not completed (FileNotFound).", self.out)
-        self.assertIn("LOGIN FAILED!", self.out)
-        self.assertFalse((self.app / "login.dat").exists())
 
-    def test_too_many_logins(self):
-        self.run_app(keys="wrong\r", begin_result="RateLimitExceeded", **self.first)
-        self.assertEqual(self.report["end"], "exit")
-        self.assertIn("Too many logins.", self.out)
+    def test_other_problems_are_explained(self):
+        for result, text in (("RateLimitExceeded", "Too many logins. Wait half an hour before you try again."),
+                             ("AccountDisabled", "Steam refused the login (AccountDisabled).")):
+            with self.subTest(result):
+                self.run_app(form=[["username", "wrong"], None], begin_result=result, **self.first)
+                self.assertEqual(self.report["form"], [self.hint, text])
 
     def test_short_network_problem_while_waiting(self):
-        self.run_app(keys="password\r", phone=20, fail_once="PollAuthSessionStatus", **self.first)
+        self.run_app(form=[self.account], phone=20, fail_once="PollAuthSessionStatus", **self.first)
         self.assertEqual(self.logons, ["OK"])
 
+    def test_no_network_while_logging_in(self):
+        self.run_app(form=[self.account, self.account], phone=5, fail_once="GetPasswordRSAPublicKey", **self.first)
+        self.assertEqual(self.logons, ["OK"])
+        self.assertIn("Could not reach Steam. Check your internet connection.", self.report["form"])
+
     def test_expired_login_asks_before_connecting(self):
-        self.run_app(days=-1, keys="password\r", phone=5, until={"ok": 1})
+        self.run_app(days=-1, form=[self.account], phone=5, until={"ok": 1})
         self.assertEqual((self.report["end"], self.logons), ("done", ["OK"]))
         self.assertIn("BeginAuthSessionViaCredentials", self.report["auth"])
+        self.assertEqual(self.report["form"][0], "The saved login is not valid anymore.")
 
     def test_login_of_another_account_is_not_used(self):
-        self.run_app(saved_for="someone else", keys="password\r", phone=5, until={"ok": 1})
+        self.run_app(saved_for="someone else", form=[self.account], phone=5, until={"ok": 1})
         self.assertIn("BeginAuthSessionViaCredentials", self.report["auth"])
 
-    def test_background_opens_a_window_for_the_login(self):
-        self.run_app("--background", exe=PYTHONW, login_window=True, **self.first)
-        self.assertEqual((self.report["end"], self.logons, self.report["auth"]), ("done", ["OK"], []))
-        self.assertEqual(self.report["called"], [[str(PYTHONW), str(self.app / "ARSI.py"), "--login"]])
+    def test_background_opens_the_window_too(self):
+        self.run_app("--background", exe=PYTHONW, form=[self.account], phone=5, **self.first)
+        self.assertEqual((self.report["end"], self.logons, self.report["console"]), ("done", ["OK"], 0))
 
-    def test_background_stops_when_the_login_window_is_closed(self):
-        self.run_app("--background", exe=PYTHONW, saved_login=False)
-        self.assertEqual((self.report["end"], self.report["connections"], len(self.report["called"])), ("exit", 0, 1))
+    def test_background_stops_when_the_window_is_closed(self):
+        self.run_app("--background", exe=PYTHONW, form=[None], saved_login=False)
+        self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 0))
         self.assertIn("LOGIN FAILED!", self.log())
-
-    def test_login_window_saves_the_login_and_closes(self):
-        self.run_app("--login", keys="password\r", phone=5, saved_login=False)
-        self.assertEqual((self.report["end"], self.report["connections"], self.report["icon"]), ("exit", 0, []))
-        self.assertTrue((self.app / "login.dat").exists())
 
 
 class Reconnect(ArsiTest):
@@ -286,9 +307,11 @@ class Reconnect(ArsiTest):
     def test_asks_for_a_new_login_after_three_refusals(self):
         for name in ("InvalidPassword", "AccessDenied", "Expired", "Revoked"):
             with self.subTest(name):
-                self.run_app(steps=[{"drop": 60}, *[{"logon": name}] * 3, {}], keys="password\r", phone=5, until={"ok": 2})
+                self.run_app(steps=[{"drop": 60}, *[{"logon": name}] * 3, {}], form=[["username", "password"]], phone=5,
+                             until={"ok": 2})
                 self.assertEqual((self.report["end"], self.logons), ("done", ["OK", name, name, name, "OK"]))
                 self.assertIn("Please log in again.", self.out)
+                self.assertEqual(self.report["form"][0], "The saved login is not valid anymore.")
                 self.assertIn("BeginAuthSessionViaCredentials", self.report["auth"])
 
     def test_single_replaced_session_does_not_stop_the_program(self):
@@ -398,6 +421,17 @@ class Message(ArsiTest):
 
 
 class Config(ArsiTest):
+    def config(self, call, *args):
+        """Calls a function of config.py in the folder of the program."""
+        code = "import config, json, sys; print(json.dumps(%s))" % call
+        result = subprocess.run([str(PYTHON), "-B", "-c", code, *args], cwd=self.app, capture_output=True, encoding="utf-8")
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout)
+
+    def save(self, **changes):
+        self.config("config.save(**json.loads(sys.argv[1]))", json.dumps(changes))
+        return self.config("config.load()")
+
     def test_stays_invisible_unless_asked(self):
         for value, status in (("no", INVISIBLE), ("", INVISIBLE), ("yes", ONLINE), ("Yes", ONLINE)):
             with self.subTest(value):
@@ -417,19 +451,146 @@ class Config(ArsiTest):
         self.assertEqual((self.report["delivered"], self.report["status"]), ([[A, "Old message"]], INVISIBLE))
         self.assertIn("NOTE: The program does not use the password", self.out)
 
-    def test_missing_username_is_reported(self):
-        self.configure(username="")
-        self.run_app()
-        self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 0))
-        self.assertIn("ERROR: config.txt file is incomplete", self.out)
-
     def test_deleted_value_line_does_not_use_the_next_comment(self):
         lines = (self.app / "config.txt").read_text(encoding="utf-8").splitlines()
         index = next(i for i, line in enumerate(lines) if "message" in line.lower() and line.startswith("//"))
         del lines[index + 1]
         (self.app / "config.txt").write_text("\n".join(lines), encoding="utf-8")
-        self.run_app(steps=[{"invites": [[A, "Stranger"]]}], until={"ok": 1, "events": 1})
-        self.assertEqual(self.report["events"], [["remove", A]])
+        self.assertEqual(self.config("config.load()")["message"], "")
+        self.assertEqual(self.save(message="Hi")["message"], "Hi")
+        self.assertEqual(len((self.app / "config.txt").read_text(encoding="utf-8").splitlines()), len(lines) + 1)
+
+    def test_new_file_is_the_same_as_the_shipped_one(self):
+        (self.app / "config.txt").unlink()
+        self.save()
+        self.assertEqual((self.app / "config.txt").read_text(encoding="utf-8").rstrip(),
+                         (PROGRAM / "config.txt").read_text(encoding="utf-8").rstrip())
+
+    def test_everything_saved_is_read_back(self):
+        values = {"username": "someone", "message": "//Şu an {name}, olmaz 👋", "allowed": ["%d Ali" % A, str(B)],
+                  "block_after": 0, "online": True}
+        for start in ("shipped", "missing"):
+            with self.subTest(start):
+                self.assertEqual({**self.save(**values), **values}, self.config("config.load()"))
+                self.assertEqual(self.config("config.load()")["message"], values["message"])
+                (self.app / "config.txt").unlink()
+
+    def test_saving_keeps_everything_else_in_the_file(self):
+        (self.app / "config.txt").write_text(OLD_CONFIG, encoding="utf-8")
+        self.save(message="New", online=True)
+        lines = (self.app / "config.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[:9] + ["Old message"], OLD_CONFIG.splitlines())
+        self.assertEqual((lines[9], lines[11:]), ("New", ["yes"]))
+
+    def test_ansi_file_is_not_damaged(self):
+        self.configure("mbcs", message="Caf\u00e9")
+        self.assertEqual(self.config("config.load()")["message"], "Caf\u00e9")
+        self.assertEqual(self.save(block_after=5)["message"], "Caf\u00e9")
+
+    def test_every_possible_steam_id_is_recognized(self):
+        # Account numbers have 32 bits, the highest ones do not start with 7656119 anymore.
+        for text, expected in (("76561197960265729", 76561197960265729), ("76561200000000001 Ali", 76561200000000001),
+                               ("https://steamcommunity.com/profiles/76561202255233023/", 76561202255233023),
+                               ("765612000000000010", None), ("12345678901234567", None)):
+            with self.subTest(text):
+                self.assertEqual(self.config("config.steam_id(sys.argv[1])", text), expected)
+
+
+class Settings(ArsiTest):
+    def change(self, *, steps=({},), linger=1, **changes):
+        self.run_app(steps=steps, clicks=[{"item": "Settings"}], settings=[changes], until={"ok": len(steps)}, linger=linger)
+
+    def value(self, name):
+        lines = (self.app / "config.txt").read_text(encoding="utf-8").splitlines()
+        return lines[next(i for i, line in enumerate(lines, 1) if line.startswith("//") and KEYS[name] in line.lower())]
+
+    def test_shows_what_is_in_the_file(self):
+        self.configure(message="Hi {name}", allowed="%d Ali, %d" % (A, B), block="7", online="yes")
+        self.change(press="Cancel")
+        self.assertEqual(self.report["settings"], [["Hi {name}", "%d Ali\n%d" % (A, B), "7", True, True, False]])
+        self.configure(block="0", online="no")
+        self.change(press="Cancel")
+        self.assertEqual(self.report["settings"][0][2:], ["3", False, False, False])
+
+    def test_changes_are_used_right_away(self):
+        self.change(steps=[{"drop": 80}, {"invites": [[A, "Ali"], [B, "Veli"]]}], message="Bye {name}", people="%d\n" % A,
+                    online=True, linger=1.5)
+        self.assertEqual((self.report["delivered"], self.report["status"]), ([[B, "Bye Veli"]], ONLINE))
+        self.assertEqual([self.value(name) for name in ("message", "allowed", "block", "online")],
+                         ["Bye {name}", str(A), "3", "yes"])
+        self.assertEqual(self.err, "")
+
+    def test_status_changes_without_a_new_login(self):
+        self.change(online=True)
+        self.assertEqual((self.report["status"], self.logons), (ONLINE, ["OK"]))
+
+    def test_block_limit(self):
+        for changes, value in ((dict(limit="5"), "5"), (dict(block=False), "0"), (dict(limit=""), "0")):
+            with self.subTest(changes):
+                self.configure(block="3")
+                self.change(**changes)
+                self.assertEqual(self.value("block"), value)
+
+    def test_limit_only_takes_numbers(self):
+        self.change(limit="x")
+        self.assertEqual(self.report["settings"][0][2], "")
+
+    def test_people_can_be_written_in_any_way(self):
+        self.change(people=" https://steamcommunity.com/profiles/%d/ \n\n%d   Ali, %d," % (A, B, C))
+        self.assertEqual(self.value("allowed"), "https://steamcommunity.com/profiles/%d/, %d Ali, %d" % (A, B, C))
+
+    def test_wrong_person_is_not_saved(self):
+        for wrong in ("gaben", "%d0" % A):
+            with self.subTest(wrong):
+                self.change(message="New", people="%d\n%s" % (B, wrong))
+                self.assertEqual(self.report["problem"], "'%s' is not a SteamID64 or a steamcommunity.com/profiles link." % wrong)
+                self.assertEqual((self.value("message"), self.value("allowed")), (Message.text, ""))
+
+    def test_cancel_changes_nothing(self):
+        before = (self.app / "config.txt").read_bytes()
+        self.change(message="New", online=True, autostart=True, press="Cancel")
+        self.assertEqual((self.app / "config.txt").read_bytes(), before)
+        self.assertEqual((self.report["status"], self.report["registry"]), (INVISIBLE, {}))
+
+    def test_opens_only_one_window(self):
+        self.run_app(clicks=[{"item": "Settings"}] * 2, settings=[{"message": "Not saved yet", "press": None}, {"press": "Cancel"}],
+                     until={"ok": 1}, linger=1.5)
+        self.assertEqual([shown[0] for shown in self.report["settings"]], ["Not saved yet"] * 2)
+
+    def test_start_with_windows_can_be_turned_on_and_off(self):
+        self.change(autostart=True)
+        command, = self.report["registry"].values()
+        self.assertEqual(command, '"%s" "%s" --background' % (PYTHONW, self.app / "ARSI.py"))
+        self.run_app(clicks=[{"item": "Settings"}] * 3, settings=[{"autostart": True}, {}, {"autostart": False}],
+                     until={"ok": 1}, linger=2)
+        self.assertEqual([shown[-1] for shown in self.report["settings"]], [True, True, False])
+        self.assertEqual(self.report["registry"], {})
+
+    def test_log_out_asks_for_the_login_again(self):
+        self.run_app(clicks=[{"item": "Settings"}], settings=[{"press": "Log out"}], form=[SavedLogin.account], phone=5,
+                     until={"ok": 2})
+        self.assertEqual((self.report["end"], self.logons, self.report["sleeps"]), ("done", ["OK", "OK"], []))
+        self.assertIn("BeginAuthSessionViaCredentials", self.report["auth"])
+        self.assertIn("Waiting for your login", " ".join(tip for _, tip in self.report["icon"]))
+
+    def test_log_out_does_not_wait_for_the_next_try(self):
+        for steps, options in (([{"logon": "RateLimitExceeded"}, {}], {}), ([{}], {"offline_at_start": 1e9})):
+            with self.subTest(options):
+                self.run_app(steps=steps, clicks=[{"item": "Settings", "offline": True}], settings=[{"press": "Log out"}],
+                             form=[SavedLogin.account, None], speed=20, deadline=8, **options)
+                self.assertIn(SavedLogin.hint, self.report["form"])
+
+    def test_log_out_leaves_nobody_in_the_friend_list(self):
+        self.run_app(steps=[{"invites": [[A, "Stranger"]]}], message_result="none", settings=[{"press": "Log out"}],
+                     clicks=[{"item": "Settings", "events": 1, "after": 0.05}], form=[None], even=True)
+        self.assertEqual((self.report["end"], self.report["friends"]), ("exit", []))
+        self.assertIn(["remove", A], self.report["events"])
+
+    def test_next_account_keeps_its_friends(self):
+        self.run_app(steps=[{"invites": [[A, "Friend of the next account"]]}, {}], cut_on="add", cut_offline=100,
+                     clicks=[{"item": "Settings", "events": 1}], settings=[{"press": "Log out"}], form=[SavedLogin.account],
+                     phone=5, until={"ok": 2}, linger=1)
+        self.assertEqual((self.logons, self.report["friends"]), (["OK", "OK"], [A]))
 
 
 class History(ArsiTest):
@@ -526,7 +687,7 @@ class Tray(ArsiTest):
 
     def test_menu_without_files(self):
         self.run_app(clicks=[{"item": None}], until={"ok": 1}, linger=1)
-        self.assertEqual(self.report["menus"], [[["Start with Windows", False], ["Stop", False]]])
+        self.assertEqual(self.report["menus"], [[["Settings", False], ["Stop", False]]])
 
     def test_opens_the_log_and_the_history(self):
         self.set_message("")
@@ -534,24 +695,17 @@ class Tray(ArsiTest):
                      clicks=[{"item": "Open ARSI.log", "events": 1}, {"item": "Open invites.log"}], until={"ok": 1}, linger=1.6)
         self.assertEqual(self.report["opened"], ["ARSI.log", "invites.log"])
 
-    def test_start_with_windows_can_be_turned_on_and_off(self):
-        self.run_app(clicks=[{"item": "Start with Windows"}], until={"ok": 1}, linger=1)
-        command, = self.report["registry"].values()
-        self.assertEqual(command, '"%s" "%s" --background' % (PYTHONW, self.app / "ARSI.py"))
-        self.run_app(clicks=[{"item": "Start with Windows"}, {"item": "Start with Windows"}], until={"ok": 1}, linger=1.6)
-        self.assertEqual([menu[0] for menu in self.report["menus"]], [["Start with Windows", False], ["Start with Windows", True]])
-        self.assertEqual(self.report["registry"], {})
-
     def test_stop_ends_the_program(self):
         for args, exe in (((), PYTHON), (("--background",), PYTHONW)):
             with self.subTest(args):
                 self.run_app(*args, exe=exe, clicks=[{"item": "Stop"}])
-                self.assertEqual((self.report["end"], self.result.returncode), ("stopped", 0))
+                self.assertEqual((self.report["end"], self.result.returncode), ("exit", 0))
+                self.assertIn("Stopped from the tray icon.", self.log() if args else self.out)
                 self.assertEqual(self.report["icon"][-1][0], "delete")
 
     def test_stop_waits_until_accepted_people_are_removed(self):
         self.run_app(steps=[{"invites": [[A, "Stranger"]]}], message_result="none", clicks=[{"item": "Stop", "events": 1, "after": 0.05}])
-        self.assertEqual((self.report["end"], self.report["friends"]), ("stopped", []))
+        self.assertEqual((self.report["end"], self.report["friends"]), ("exit", []))
         self.assertIn(["remove", A], self.report["events"])
 
     def test_icon_comes_back_when_the_taskbar_restarts(self):
@@ -660,9 +814,10 @@ class Background(ArsiTest):
 
     def test_error_ends_without_waiting_for_enter(self):
         (self.app / "config.txt").unlink()
+        (self.app / "config.txt").mkdir()
         self.run_app("--background", exe=PYTHONW)
         self.assertEqual(self.report["end"], "exit")
-        self.assertIn("'config.txt' not found", self.log())
+        self.assertIn("ERROR: An issue occurred while reading config", self.log())
         self.assertNotIn("Press ENTER", self.log())
 
     def test_works_when_started_from_another_folder(self):

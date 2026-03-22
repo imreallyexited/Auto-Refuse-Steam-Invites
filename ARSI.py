@@ -1,10 +1,9 @@
 import ctypes
 import io
 import os
-import re
-import subprocess
 import sys
 import time
+from functools import partial
 
 BACKGROUND = "--background" in sys.argv
 
@@ -39,6 +38,7 @@ os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 
 # Patching gevent and socket for Steam client
 import gevent.monkey
+import gevent.pool
 gevent.monkey.patch_socket()
 gevent.monkey.patch_ssl()
 
@@ -53,9 +53,11 @@ from steam.client import SteamClient
 from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, EResult
 from steam.enums.emsg import EMsg
 
+import config
 import steam_login
 import steam_socket
 import tray
+import windows
 
 # Steam is busy, the account itself is fine.
 TEMPORARY_ERRORS = (EResult.Fail, EResult.NoConnection, EResult.Busy, EResult.Timeout, EResult.ServiceUnavailable,
@@ -65,85 +67,84 @@ LOGIN_ERRORS = (EResult.InvalidPassword, EResult.AccessDenied, EResult.Expired, 
 
 # --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
 def pause_and_exit():
-    if not BACKGROUND:
-        print("\n" + "="*40)
-        input("Program terminated. Press ENTER to exit...")
-    sys.exit()
+    try:
+        if not BACKGROUND:
+            print("\n" + "="*40)
+            input("Program terminated. Press ENTER to exit...")
+    finally:
+        leave()
 
-# --- HELPER FUNCTION: READ THE VALUE BELOW A COMMENT IN CONFIG ---
-def setting(name):
-    for comment, value in zip(config, config[1:]):
-        if comment.startswith("//") and name in comment.lower():
-            return "" if value.startswith("//") else value.strip()
-    return ""
+def leave():
+    icon.remove()
+    sys.stdout.flush()
+    # Python would wait forever for the thread of the windows.
+    os._exit(0)
+
+# --- HELPER FUNCTION: LET THE OTHER THREADS USE THE STEAM CLIENT ---
+def on_main_thread(function, *args):
+    loop.run_callback_threadsafe(gevent.spawn, function, *args)
 
 print("\n" + "="*40)
 print("   Auto-Refuse-Steam-Invites (Alpha)")
 print("   Github: github.com/imreallyexited/Auto-Refuse-Steam-Invites")
 print("="*40 + "\n")
 
-try:
-    if not os.path.exists("config.txt"):
-        print("ERROR: 'config.txt' not found!")
-        print("Please ensure config.txt is in the same folder as the executable.")
-        pause_and_exit()
-
-    # Read config lines
-    config = open("config.txt", "r+", encoding="utf-8-sig", errors="replace").read().splitlines()
-    
-    username = setting("username")
-    if not username:
-        print("ERROR: config.txt file is incomplete or corrupted.")
-        print("Please check the username field.")
-        pause_and_exit()
-
-    if setting("password"):
-        print("NOTE: The program does not use the password and secrets in config.txt anymore, you should delete them.")
-
-except Exception as e:
-    print(f"ERROR: An issue occurred while reading config:\n{e}")
-    pause_and_exit()
-
-def get_token():
-    token = steam_login.load(username)
-    if not token and BACKGROUND:
-        print("Steam login needed, opening a window for it.")
-        program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
-        subprocess.call([*program, "--login"])
-        token = steam_login.load(username)
-    elif not token:
-        token = steam_login.ask(username)
-
-    if not token:
-        print("\nLOGIN FAILED! The login was not completed.")
-        pause_and_exit()
-    return token
-
-if "--login" in sys.argv:
-    try:
-        get_token()
-    except KeyboardInterrupt:
-        pass
-    sys.exit()
-
-message = setting("message")
-block_after = int(setting("block someone")) if setting("block someone").isdecimal() else 0
-
-allowed = set()
-for person in filter(None, map(str.strip, setting("never be rejected").split(","))):
-    steam_id = re.search(r"7656119\d{10}", person)
-    if steam_id:
-        allowed.add(int(steam_id.group()))
-    else:
-        print(f"WARNING: '{person}' in the allow list is not a SteamID64.")
-
+loop = gevent.get_hub().loop
 last_replaced = 0
 temporary_friends = set()
+rejections = gevent.pool.Group()
 client = SteamClient()
 client.connection = steam_socket.WebSocketConnection()
 client.auto_discovery = False
-# Offline would also turn off chat, which the message needs.
-client.persona_state = EPersonaState.Online if setting("online").lower() == "yes" else EPersonaState.Invisible
+username, token = "", None
+
+def apply_settings():
+    global message, block_after, allowed
+    settings = config.load()
+    message, block_after = settings["message"], settings["block_after"]
+    allowed = set(map(config.steam_id, settings["allowed"])) - {None}
+    for person in settings["allowed"]:
+        if not config.steam_id(person):
+            print(f"WARNING: '{person}' in the allow list is not a SteamID64.")
+
+    # Offline would also turn off chat, which the message needs.
+    client.persona_state = EPersonaState.Online if settings["online"] else EPersonaState.Invisible
+    if client.logged_on:
+        client.change_status(persona_state=client.persona_state)
+
+def get_token(refused=False):
+    global username
+    token = None if refused else steam_login.load(username)
+    if not token:
+        print("Waiting for your Steam login in the window...")
+        icon.status("Waiting for your login")
+        problem = "The saved login is not valid anymore." if os.path.exists(steam_login.FILE) else ""
+        steam_login.forget()
+        username, token = steam_login.ask(username, problem) or (username, None)
+        if not token:
+            print("\nLOGIN FAILED! The login was not completed.")
+            pause_and_exit()
+        config.save(username=username)
+    return token
+
+def log_out():
+    global token
+    # Nobody may stay in the friend list of the old account.
+    for _ in range(200):
+        if not (temporary_friends and client.logged_on):
+            break
+        client.sleep(0.1)
+    # The next account may be friends with them.
+    rejections.kill()
+    temporary_friends.clear()
+    steam_login.forget()
+    token = None
+    client.emit("log_out")
+    client.disconnect()
+
+def open_settings():
+    windows.run(windows.open_settings, username if token else "", partial(on_main_thread, apply_settings),
+                partial(on_main_thread, log_out))
 
 def stop():
     print("\nStopped from the tray icon.")
@@ -152,15 +153,24 @@ def stop():
         if not temporary_friends:
             break
         time.sleep(0.1)
-    icon.remove()
-    os._exit(0)
+    leave()
 
 def tray_menu():
     files = [(f"Open {name}", lambda path=os.path.abspath(name): os.startfile(path), False)
              for name in ("ARSI.log", "invites.log") if os.path.exists(name)]
-    return files + [("Start with Windows", tray.toggle_autostart, tray.starts_with_windows()), ("Stop", stop, False)]
+    return [("Settings", open_settings, False), *files, ("Stop", stop, False)]
 
+windows.start()
 icon = tray.Icon(tray_menu)
+
+try:
+    username = config.load()["username"]
+    apply_settings()
+    if config.value(config.read(), "password"):
+        print("NOTE: The program does not use the password and secrets in config.txt anymore, you should delete them.")
+except Exception as e:
+    print(f"ERROR: An issue occurred while reading config:\n{e}")
+    pause_and_exit()
 
 @client.on("error")
 def handle_error(result):
@@ -256,6 +266,9 @@ def times_rejected(user):
     return count
 
 @client.friends.on("friend_invite")
+def handle_invite(user):
+    rejections.spawn(reject_invite, user)
+
 def reject_invite(user):
     # Try to get username, fallback to Steam ID
     try:
@@ -295,20 +308,24 @@ def remove_temporary_friends():
             client.friends.remove(steam_id)
 
 try:
-    token = get_token()
     logged_in_before = False
     refusals = 0
     while True:
+        token = token or get_token()
         print("Connecting to Steam servers...")
         reached = steam_socket.connect(client)
         if not reached:
             print("Could not reach Steam. Trying again every 30 seconds...")
-        while not reached:
-            client.sleep(30)
+        while token and not reached:
+            client.wait_event("log_out", timeout=30)
             reached = steam_socket.connect(client)
 
         # Attempt login
-        result = steam_login.log_on(client, username, token)
+        if token:
+            result = steam_login.log_on(client, username, token)
+        # Logged out in the meantime
+        if not token:
+            continue
 
         if result == EResult.OK:
             logged_in_before = True
@@ -322,8 +339,7 @@ try:
             refusals += 1
             if refusals == 3:
                 print("\nSteam does not accept the saved login anymore. Please log in again.")
-                steam_login.forget()
-                token = get_token()
+                token = get_token(refused=True)
                 refusals = 0
                 continue
         elif not (logged_in_before or result in TEMPORARY_ERRORS):
@@ -332,11 +348,11 @@ try:
 
         delay = 1800 if result in (EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle) else 60
         print(f"Login refused ({result.name}). Trying again in {delay} seconds...")
-        client.sleep(delay)
+        client.wait_event("log_out", timeout=delay)
 
 except KeyboardInterrupt:
     print("\nStopped by user.")
     pause_and_exit()
 except Exception as GenlError:
-    print(f"\nUNEXPECTED ERROR:\n{GenlError}")
+    print(f"\nUNEXPECTED ERROR:\n{GenlError!r}")
     pause_and_exit()

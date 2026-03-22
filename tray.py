@@ -7,6 +7,7 @@ import winreg
 from ctypes import wintypes
 
 TITLE = "Auto-Refuse-Steam-Invites"
+ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ARSI.ico")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP, WM_TRAY = 0x111, 0x202, 0x205, 0x8000
@@ -14,7 +15,6 @@ NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
 MF_CHECKED = 8
 TPM_RIGHTBUTTON = 2
-IDI_SHIELD = 32518
 CTRL_CLOSE_EVENT = 2
 
 user32 = ctypes.WinDLL("user32")
@@ -41,14 +41,14 @@ class NOTIFYICONDATA(ctypes.Structure):
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATA)]
+shell32.ExtractIconExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.HICON),
+                                   ctypes.POINTER(wintypes.HICON), wintypes.UINT]
 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
                                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
                                    wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
 user32.CreateWindowExW.restype = wintypes.HWND
-user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
-user32.LoadIconW.restype = wintypes.HICON
 user32.CreatePopupMenu.restype = wintypes.HMENU
 user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
 user32.DestroyMenu.argtypes = [wintypes.HMENU]
@@ -74,7 +74,9 @@ class Icon:
         window_class = WNDCLASS(lpfnWndProc=self.window_procedure, hInstance=module, lpszClassName=TITLE)
         user32.RegisterClassW(ctypes.byref(window_class))
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
-        self.data.hIcon = user32.LoadIconW(None, IDI_SHIELD)
+        icon = wintypes.HICON()
+        shell32.ExtractIconExW(ICON, 0, None, ctypes.byref(icon), 1)
+        self.data.hIcon = icon
         self.data.hWnd = user32.CreateWindowExW(0, TITLE, TITLE, 0, 0, 0, 0, 0, None, None, module, None)
         self.notify(NIM_ADD)
         msg = wintypes.MSG()
