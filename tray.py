@@ -1,8 +1,9 @@
-import atexit
 import ctypes
+import hashlib
 import os
 import sys
 import threading
+import time
 import winreg
 from ctypes import wintypes
 
@@ -10,20 +11,19 @@ TITLE = "Auto-Refuse-Steam-Invites"
 ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ARSI.ico")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
-WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP, WM_TRAY = 0x111, 0x202, 0x205, 0x8000
+WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP, WM_TRAY, WM_OPEN = 0x111, 0x202, 0x205, 0x8000, 0x8001
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
-MF_CHECKED = 8
 TPM_RIGHTBUTTON = 2
-CTRL_CLOSE_EVENT = 2
+ERROR_ALREADY_EXISTS = 183
+ASFW_ANY = 0xFFFFFFFF
 
 user32 = ctypes.WinDLL("user32")
 shell32 = ctypes.WinDLL("shell32")
-kernel32 = ctypes.WinDLL("kernel32")
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-CTRLPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
 class WNDCLASS(ctypes.Structure):
     _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
@@ -49,6 +49,10 @@ user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LP
                                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
                                    wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
 user32.CreateWindowExW.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
 user32.CreatePopupMenu.restype = wintypes.HMENU
 user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
 user32.DestroyMenu.argtypes = [wintypes.HMENU]
@@ -56,17 +60,30 @@ user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                   wintypes.HWND, wintypes.LPVOID]
 
+def already_running():
+    """Copies in other folders may use another account, so they do not count."""
+    name = hashlib.sha1(os.getcwd().lower().encode()).hexdigest()
+    # Windows removes it when the program ends.
+    kernel32.CreateMutexW(None, False, f"{TITLE} {name}")
+    return ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+
+def open_other_copy():
+    # It may still be starting.
+    for _ in range(50):
+        window = user32.FindWindowW(TITLE, os.getcwd())
+        if window:
+            user32.AllowSetForegroundWindow(ASFW_ANY)
+            user32.PostMessageW(window, WM_OPEN, 0, 0)
+            break
+        time.sleep(0.2)
+
 class Icon:
-    def __init__(self, menu):
-        self.menu = menu
+    def __init__(self, menu, open_window):
+        self.menu, self.open_window = menu, open_window
         self.items = []
         self.data = NOTIFYICONDATA(cbSize=ctypes.sizeof(NOTIFYICONDATA), uID=1, uCallbackMessage=WM_TRAY,
                                    uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP, szTip=f"{TITLE}\nConnecting...")
         self.window_procedure = WNDPROC(self.handle)
-        # Closing the console window skips atexit.
-        self.console_handler = CTRLPROC(lambda event: event >= CTRL_CLOSE_EVENT and self.remove())
-        kernel32.SetConsoleCtrlHandler(self.console_handler, True)
-        atexit.register(self.remove)
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
@@ -77,7 +94,7 @@ class Icon:
         icon = wintypes.HICON()
         shell32.ExtractIconExW(ICON, 0, None, ctypes.byref(icon), 1)
         self.data.hIcon = icon
-        self.data.hWnd = user32.CreateWindowExW(0, TITLE, TITLE, 0, 0, 0, 0, 0, None, None, module, None)
+        self.data.hWnd = user32.CreateWindowExW(0, TITLE, os.getcwd(), 0, 0, 0, 0, 0, None, None, module, None)
         self.notify(NIM_ADD)
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -87,7 +104,9 @@ class Icon:
         shell32.Shell_NotifyIconW(operation, ctypes.byref(self.data))
 
     def handle(self, window, message, wparam, lparam):
-        if message == WM_TRAY and lparam in (WM_LBUTTONUP, WM_RBUTTONUP):
+        if message == WM_OPEN or message == WM_TRAY and lparam == WM_LBUTTONUP:
+            self.open_window()
+        elif message == WM_TRAY and lparam == WM_RBUTTONUP:
             self.show_menu()
         elif message == WM_COMMAND:
             self.items[(wparam & 0xFFFF) - 1][1]()
@@ -100,8 +119,8 @@ class Icon:
     def show_menu(self):
         self.items = self.menu()
         popup = user32.CreatePopupMenu()
-        for number, (text, _, checked) in enumerate(self.items, 1):
-            user32.AppendMenuW(popup, MF_CHECKED if checked else 0, number, text)
+        for number, (text, _) in enumerate(self.items, 1):
+            user32.AppendMenuW(popup, 0, number, text)
         point = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(point))
         # Without this the menu stays open when the user clicks elsewhere.

@@ -5,9 +5,16 @@ import sys
 import time
 from functools import partial
 
+import tray
+
 BACKGROUND = "--background" in sys.argv
 
 os.chdir(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)))
+
+if tray.already_running():
+    if not BACKGROUND:
+        tray.open_other_copy()
+    sys.exit()
 
 class TimedLog(io.TextIOWrapper):
     line_start = True
@@ -20,18 +27,13 @@ class TimedLog(io.TextIOWrapper):
             self.line_start = line.endswith("\n")
         return len(text)
 
-if BACKGROUND:
+if BACKGROUND or sys.stdout is None:
     try:
         if os.path.getsize("ARSI.log") > 1_000_000:
             os.replace("ARSI.log", "ARSI.old.log")
     except OSError:
         pass
     sys.stdout = sys.stderr = TimedLog(open("ARSI.log", "ab"), encoding="utf-8", line_buffering=True)
-elif sys.stdout is None:
-    # The exe is built without a console so background mode never shows a window.
-    ctypes.windll.kernel32.AllocConsole()
-    sys.stdin = open("CONIN$")
-    sys.stdout = sys.stderr = open("CONOUT$", "w", buffering=1)
 
 # Fix for Google Protobuf error
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
@@ -54,9 +56,9 @@ from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, ERes
 from steam.enums.emsg import EMsg
 
 import config
+import history
 import steam_login
 import steam_socket
-import tray
 import windows
 
 # Steam is busy, the account itself is fine.
@@ -64,15 +66,14 @@ TEMPORARY_ERRORS = (EResult.Fail, EResult.NoConnection, EResult.Busy, EResult.Ti
                     EResult.TryAnotherCM, EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle)
 # The saved login was cancelled or the password was changed.
 LOGIN_ERRORS = (EResult.InvalidPassword, EResult.AccessDenied, EResult.Expired, EResult.Revoked)
+MB_ICONERROR, MB_SETFOREGROUND = 0x10, 0x10000
 
-# --- HELPER FUNCTION: PREVENT WINDOW CLOSING ---
-def pause_and_exit():
-    try:
-        if not BACKGROUND:
-            print("\n" + "="*40)
-            input("Program terminated. Press ENTER to exit...")
-    finally:
-        leave()
+# --- HELPER FUNCTIONS: END THE PROGRAM ---
+def fail(problem):
+    print(f"\n{problem}")
+    if not BACKGROUND:
+        ctypes.windll.user32.MessageBoxW(None, problem, tray.TITLE, MB_ICONERROR | MB_SETFOREGROUND)
+    leave()
 
 def leave():
     icon.remove()
@@ -112,18 +113,22 @@ def apply_settings():
     if client.logged_on:
         client.change_status(persona_state=client.persona_state)
 
+def show_status(text, connected=False):
+    icon.status(text)
+    windows.run(windows.show_status, text, connected, username if token else "")
+
 def get_token(refused=False):
     global username
     token = None if refused else steam_login.load(username)
     if not token:
         print("Waiting for your Steam login in the window...")
-        icon.status("Waiting for your login")
+        show_status("Waiting for your login")
         problem = "The saved login is not valid anymore." if os.path.exists(steam_login.FILE) else ""
         steam_login.forget()
         username, token = steam_login.ask(username, problem) or (username, None)
         if not token:
-            print("\nLOGIN FAILED! The login was not completed.")
-            pause_and_exit()
+            print("\nThe login window was closed.")
+            leave()
         config.save(username=username)
     return token
 
@@ -142,9 +147,14 @@ def log_out():
     client.emit("log_out")
     client.disconnect()
 
-def open_settings():
-    windows.run(windows.open_settings, username if token else "", partial(on_main_thread, apply_settings),
-                partial(on_main_thread, log_out))
+def set_blocked(steam_id, name, wanted):
+    """Used by the buttons in the window."""
+    result = block(steam_id, wanted)
+    if result == EResult.OK:
+        history.add("blocked" if wanted else "unblocked", steam_id, name)
+        print(f"\nACTION: {'Blocked' if wanted else 'Unblocked'} {name}")
+    else:
+        windows.run(windows.show_problem, f"Steam did not {'block' if wanted else 'unblock'} {name} ({result.name}).")
 
 def stop():
     print("\nStopped from the tray icon.")
@@ -156,12 +166,16 @@ def stop():
     leave()
 
 def tray_menu():
-    files = [(f"Open {name}", lambda path=os.path.abspath(name): os.startfile(path), False)
+    files = [(f"Open {name}", partial(os.startfile, os.path.abspath(name)))
              for name in ("ARSI.log", "invites.log") if os.path.exists(name)]
-    return [("Settings", open_settings, False), *files, ("Stop", stop, False)]
+    return [("Open", open_window), ("Settings", partial(windows.run, windows.open_settings)), *files, ("Stop", stop)]
 
-windows.start()
-icon = tray.Icon(tray_menu)
+def open_window():
+    windows.run(windows.open_main)
+
+windows.start(save=partial(on_main_thread, apply_settings), log_out=partial(on_main_thread, log_out),
+              set_blocked=partial(on_main_thread, set_blocked))
+icon = tray.Icon(tray_menu, open_window)
 
 try:
     username = config.load()["username"]
@@ -169,8 +183,7 @@ try:
     if config.value(config.read(), "password"):
         print("NOTE: The program does not use the password and secrets in config.txt anymore, you should delete them.")
 except Exception as e:
-    print(f"ERROR: An issue occurred while reading config:\n{e}")
-    pause_and_exit()
+    fail(f"Could not read config.txt: {e}")
 
 @client.on("error")
 def handle_error(result):
@@ -179,15 +192,14 @@ def handle_error(result):
 @client.on("logged_on")
 def handle_logged_on():
     print(f"SUCCESS: Logged in as '{client.user.name}'")
-    icon.status(f"Connected as {client.user.name}")
+    show_status(f"Connected as {client.user.name}", connected=True)
     print("MODE: Auto-Refuse Invites is ACTIVE.")
     print("-" * 30)
-    print("Waiting for invites... (Close window to stop)")
+    print("Waiting for invites...")
 
 @client.on("disconnected")
 def handle_disconnect():
     print("\nDisconnected from Steam.")
-    icon.status("Reconnecting...")
 
 @client.on(EMsg.ClientLoggedOff)
 def handle_logged_off(msg):
@@ -195,8 +207,7 @@ def handle_logged_off(msg):
     if msg.body.eresult == EResult.LogonSessionReplaced:
         # Two running copies would keep kicking each other out.
         if time.time() - last_replaced < 3600:
-            print("\nAnother copy of this program is using the same account. Stopping this one.")
-            pause_and_exit()
+            fail("Another copy of this program is using the same account. Stopping this one.")
         last_replaced = time.time()
 
 def send_message(user, user_id):
@@ -230,40 +241,15 @@ def send_message(user, user_id):
     except Exception as e:
         print(f"ERROR: Could not send message. Reason: {e}")
 
-def block(user, user_id, invites):
+def block(steam_id, wanted=True):
     try:
         # Loaded by name as well.
         import steam.protobufs.steammessages_player_pb2
 
-        result = EResult(client.friends.block(user))
-        if result == EResult.OK:
-            print(f"ACTION: Blocked {user_id} after {invites} invites.")
-            return True
-        print(f"WARNING: Steam did not block {user_id} ({result.name})")
+        return EResult(client.friends.block(steam_id) if wanted else client.friends.unblock(steam_id))
     except Exception as e:
-        print(f"ERROR: Could not block. Reason: {e}")
-    return False
-
-def save_invite(user, user_id, result):
-    try:
-        with open("invites.log", "a", encoding="utf-8") as history:
-            # The name goes last, so nobody can fake the other fields with it.
-            print(time.strftime("%Y-%m-%d %H:%M:%S"), result, f"https://steamcommunity.com/profiles/{int(user.steam_id)}",
-                  " ".join(user_id.split()), sep=" | ", file=history)
-    except OSError as e:
-        print(f"ERROR: Could not save the invite. Reason: {e}")
-
-def times_rejected(user):
-    count = 0
-    try:
-        with open("invites.log", encoding="utf-8", errors="replace") as history:
-            for line in history:
-                fields = line.split(" | ", 3)
-                if len(fields) == 4 and fields[2].endswith(f"/{int(user.steam_id)}"):
-                    count = count + 1 if fields[1] == "rejected" else 0
-    except OSError:
-        pass
-    return count
+        print(f"ERROR: Could not block or unblock. Reason: {e}")
+        return EResult.Fail
 
 @client.friends.on("friend_invite")
 def handle_invite(user):
@@ -281,7 +267,7 @@ def reject_invite(user):
         return
 
     print(f"\nDETECTED: Invite from {user_id}")
-    invites = times_rejected(user) + 1
+    invites = history.times_rejected(user.steam_id) + 1
     unwanted = 0 < block_after <= invites
     if message and not unwanted:
         send_message(user, user_id)
@@ -291,8 +277,15 @@ def reject_invite(user):
     except Exception as e:
         print(f"ERROR: Could not reject invite. Reason: {e}")
 
-    blocked = unwanted and block(user, user_id, invites)
-    save_invite(user, user_id, "blocked" if blocked else "rejected")
+    result = "rejected"
+    if unwanted:
+        answer = block(user.steam_id)
+        if answer == EResult.OK:
+            print(f"ACTION: Blocked {user_id} after {invites} invites.")
+            result = "blocked"
+        else:
+            print(f"WARNING: Steam did not block {user_id} ({answer.name})")
+    history.add(result, user.steam_id, user_id)
 
 @client.friends.on("friend_removed")
 def forget_temporary_friend(user):
@@ -310,12 +303,19 @@ def remove_temporary_friends():
 try:
     logged_in_before = False
     refusals = 0
+    window_opened = BACKGROUND
     while True:
         token = token or get_token()
+        if not window_opened:
+            open_window()
+            window_opened = True
+
         print("Connecting to Steam servers...")
+        show_status("Connecting...")
         reached = steam_socket.connect(client)
         if not reached:
             print("Could not reach Steam. Trying again every 30 seconds...")
+            show_status("Could not reach Steam, trying again...")
         while token and not reached:
             client.wait_event("log_out", timeout=30)
             reached = steam_socket.connect(client)
@@ -343,16 +343,16 @@ try:
                 refusals = 0
                 continue
         elif not (logged_in_before or result in TEMPORARY_ERRORS):
-            print(f"\nLOGIN FAILED! Error Code: {repr(result)}")
-            pause_and_exit()
+            fail(f"Steam refused the login ({result.name}).")
 
         delay = 1800 if result in (EResult.RateLimitExceeded, EResult.AccountLoginDeniedThrottle) else 60
         print(f"Login refused ({result.name}). Trying again in {delay} seconds...")
+        reason = "Login refused" if result in LOGIN_ERRORS else "Steam is busy"
+        show_status(time.strftime(f"{reason}, next try at %H:%M", time.localtime(time.time() + delay)))
         client.wait_event("log_out", timeout=delay)
 
 except KeyboardInterrupt:
     print("\nStopped by user.")
-    pause_and_exit()
+    leave()
 except Exception as GenlError:
-    print(f"\nUNEXPECTED ERROR:\n{GenlError!r}")
-    pause_and_exit()
+    fail(f"Unexpected error: {GenlError!r}")

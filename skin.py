@@ -5,10 +5,12 @@ from tkinter import font, ttk
 # The green Steam client from 2003.
 OLIVE, MOSS, LIGHT, DARK = "#4C5844", "#3E4637", "#889180", "#282E22"
 TEXT, NOTE, FADED, WHITE = "#D8DED3", "#C4CBBA", "#758666", "#FFFFFF"
-BRASS, MUSTARD, TROUGH = "#D9CB6B", "#958831", "#5A6A50"
+BRASS, MUSTARD, TROUGH = "#D9CB6B", "#7F7429", "#5A6A50"
 
 TEXT_BOX = dict(bg=MOSS, fg=TEXT, insertbackground=TEXT, selectbackground=MUSTARD, selectforeground=WHITE,
                 font="TkTextFont", borderwidth=0, highlightthickness=0)
+MENU = dict(bg=OLIVE, fg=TEXT, activebackground=MUSTARD, activeforeground=WHITE, disabledforeground=FADED,
+            font="TkDefaultFont", borderwidth=0, activeborderwidth=0)
 
 scale = edge = 1
 images = []
@@ -105,6 +107,18 @@ def apply(root):
     style.layout("Vertical.TScrollbar", [("Skin.trough", {"sticky": "nsew", "children": [
         ("Skin.uparrow", {"side": "top"}), ("Skin.downarrow", {"side": "bottom"}),
         ("Skin.thumb", {"expand": True, "sticky": "nsew"})]})])
+
+    style.layout("Treeview", [("Treeview.treearea", {"sticky": "nsew"})])
+    style.configure("Treeview", background=MOSS, fieldbackground=MOSS, rowheight=px(20))
+    style.map("Treeview", background=[("selected", "focus", MUSTARD), ("selected", DARK)],
+              foreground=[("selected", WHITE)])
+    # Tk adds 4 pixels itself.
+    style.configure("Cell", padding=(px(5) + edge - 4, 0))
+    style.element_create("Skin.heading", "image", bevel(OLIVE, LIGHT, DARK), border=edge, sticky="nsew",
+                         width=px(16), height=px(16))
+    style.layout("Heading", [("Skin.heading", {"sticky": "nsew", "children": [
+        ("Treeheading.padding", {"sticky": "nsew", "children": [("Treeheading.text", {"sticky": "w"})]})]})])
+    style.configure("Heading", padding=(px(5), px(2), px(5), px(3)))
 
 def title_bar(window):
     """Makes the title bar dark, on Windows 11 also green."""

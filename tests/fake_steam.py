@@ -50,7 +50,7 @@ speed = 10 / patience if scenario.get("even") else scenario.get("speed", 100)
 start, tick = time.time(), time.monotonic()
 
 report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
-                              "icon", "menus", "opened", "form", "settings")}
+                              "icon", "menus", "opened", "form", "settings", "windows", "main", "problems")}
 report.update(connections=0, lookups=0, pongs=0)
 
 names = {OWN_ID: "Test Account"}
@@ -325,7 +325,8 @@ def after_login(connection, step):
 
 
 def answer_login(connection, step, body):
-    known = body.account_name == "username" and body.access_token in tokens and not body.password
+    token_is_known = body.access_token in tokens or body.access_token and scenario.get("any_token")
+    known = body.account_name == "username" and token_is_known and not body.password
     result = EResult[step.get("logon", "OK" if known else "InvalidPassword")]
     report["logons"].append([result.name, round(now() - start)])
     if "late" in step:
@@ -334,8 +335,6 @@ def answer_login(connection, step, body):
     msg = MsgProto(EMsg.ClientLogOnResponse)
     msg.header.steamid, msg.header.client_sessionid = OWN_ID, 1
     msg.body.eresult, msg.body.heartbeat_seconds = result, 9
-    if "press_enter" in scenario:
-        threading.Thread(target=press_enter, args=(scenario["press_enter"],), daemon=True).start()
     if result != EResult.OK:
         connection.refuse(msg)
         return
@@ -411,7 +410,7 @@ def answer(connection, step, msg):
         body = get_um(name)()
         body.ParseFromString(msg.payload)
         if name == "Player.IgnoreFriend#1":
-            report["events"].append(["block", body.steamid])
+            report["events"].append(["unblock" if body.unignore else "block", body.steamid])
             service_reply(connection, msg, scenario.get("block_result", "OK"))
             return
         assert name == "FriendMessages.SendMessage#1", name
@@ -502,28 +501,42 @@ def descendants(widget):
         yield from descendants(child)
 
 
-class KeyEvent(ctypes.Structure):
-    _fields_ = [("down", wintypes.BOOL), ("repeat", wintypes.WORD), ("key", wintypes.WORD),
-                ("scan", wintypes.WORD), ("char", wintypes.WCHAR), ("state", wintypes.DWORD)]
+def fake_show(window):
+    report["windows"].append(window.top.title())
+    real_show(window)
 
 
-class InputRecord(ctypes.Structure):
-    _fields_ = [("type", wintypes.WORD), ("event", KeyEvent)]
+def use_main_window():
+    """Selects people in the main window and presses buttons like a person would."""
+    for step in scenario["main"]:
+        while len(report["events"]) < step.get("events", 0) or not (
+                windows.main_window and (windows.main_window.seen or step.get("closed"))):
+            real_sleep(0.005)
+        real_sleep(step.get("after", 0.7 * patience))
+        windows.run(press, windows.main_window, step)
+        real_sleep(0.7 * patience)
+        windows.run(note_main_window, windows.main_window)
+        real_sleep(0.1 * patience)
 
 
-def press_enter(delay):
-    """Presses Enter in the console window that the program opened itself."""
-    time.sleep(delay)
-    kernel32 = ctypes.WinDLL("kernel32")
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel32.WriteConsoleInputW.argtypes = [wintypes.HANDLE, ctypes.POINTER(InputRecord), wintypes.DWORD,
-                                            ctypes.POINTER(wintypes.DWORD)]
-    console = kernel32.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)
-    for down in (1, 0):
-        record = InputRecord(1, KeyEvent(down, 1, 13, 28, "\r", 0))
-        kernel32.WriteConsoleInputW(console, ctypes.byref(record), 1, ctypes.byref(wintypes.DWORD()))
+def press(window, step):
+    if "select" in step:
+        lines = {window.list.set(line, "name"): line for line in window.list.get_children()}
+        window.list.selection_set(lines[step["select"]])
+        window.update_actions()
+    if "press" in step:
+        next(widget for widget in descendants(window.top) if widget.winfo_class() == "TButton"
+             and widget.cget("text") == step["press"]).invoke()
+    if step.get("close"):
+        window.close()
+
+
+def note_main_window(window):
+    report["main"].append({
+        "rows": [[window.list.set(line, "name"), window.list.set(line, "result")] for line in window.list.get_children()],
+        "times": [window.list.set(line, "time") for line in window.list.get_children()],
+        "selected": window.person()[1], "status": window.status.cget("text"), "totals": window.totals.cget("text"),
+        "buttons": {button.cget("text"): not button.instate(["disabled"]) for button in window.actions}})
 
 
 # Tray icon, nothing appears on the screen
@@ -540,12 +553,11 @@ def fake_popup(menu, flags, x, y, reserved, handle, rect):
     menu, by_position, items = wintypes.HMENU(menu), 0x400, {}
     for position in range(user32.GetMenuItemCount(menu)):
         user32.GetMenuStringW(menu, position, text, 200, by_position)
-        checked = bool(user32.GetMenuState(menu, position, by_position) & 8)
-        items[text.value] = user32.GetMenuItemID(menu, position), checked
-    report["menus"].append([[name, checked] for name, (_, checked) in items.items()])
+        items[text.value] = user32.GetMenuItemID(menu, position)
+    report["menus"].append(list(items))
     wanted = clicks.pop(0)
     if wanted in items:
-        post_message(0x111, items[wanted][0])
+        post_message(0x111, items[wanted])
     return 1
 
 
@@ -562,6 +574,8 @@ def click():
         real_sleep(step.get("after", 0.2 * patience))
         if "broadcast" in step:
             post_message(ctypes.windll.user32.RegisterWindowMessageW(step["broadcast"]))
+        elif step.get("left"):
+            post_message(window["message"], lparam=0x202)
         else:
             clicks.append(step["item"])
             post_message(window["message"], lparam=0x205)
@@ -604,6 +618,7 @@ gevent.sleep, EventEmitter.wait_event, time.time = fast_sleep, fast_wait, now
 webapi.get = webapi.post = web_api
 os._exit, os.startfile = fake_exit, lambda path: report["opened"].append(os.path.basename(path))
 tkinter.Wm.deiconify = lambda window: None
+ctypes.windll.user32.MessageBoxW = lambda window, text, *args: report["problems"].append(text)
 if scenario.get("without_message_module"):
     sys.modules["steam.protobufs.steammessages_friendmessages_pb2"] = None
 
@@ -614,8 +629,9 @@ import tray
 import windows
 
 steam_socket.URL, steam_socket.TIMEOUT = "ws://{}:{}/cmsocket/", patience
-real_turn_to, real_open_settings = windows.Login.turn_to, windows.open_settings
-windows.Login.turn_to, windows.open_settings = fake_turn_to, fake_open_settings
+real_turn_to, real_open_settings, real_show = windows.Login.turn_to, windows.open_settings, windows.Window.show
+windows.Login.turn_to, windows.open_settings, windows.Window.show = fake_turn_to, fake_open_settings, fake_show
+windows.messagebox.showerror = lambda title, text, **options: report["problems"].append(text)
 tray.winreg = FakeRegistry()
 tray.shell32.Shell_NotifyIconW = (lambda *args: 0) if scenario.get("no_tray") else fake_notify
 tray.user32.TrackPopupMenu = fake_popup
@@ -634,6 +650,8 @@ server.start()
 gevent.spawn(finish_when_done)
 if "clicks" in scenario:
     gevent.spawn(click)
+if "main" in scenario:
+    gevent.spawn(use_main_window)
 threading.Thread(target=give_up, daemon=True).start()
 if "ctrl_c" in scenario:
     # gevent loses it when it arrives at a bad moment, people press it again then.

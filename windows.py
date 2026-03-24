@@ -1,18 +1,23 @@
+import os
 import queue
 import re
 import threading
+import time
 import tkinter
-from tkinter import ttk
+from tkinter import messagebox, ttk
+from types import SimpleNamespace
 
 import gevent
 
 import config
+import history
 import skin
 import tray
 from skin import px
 
 requests = queue.SimpleQueue()
-root = settings = None
+root = login = main_window = settings = None
+status = SimpleNamespace(text="Connecting...", connected=False, account="")
 
 def run(function, *args):
     """Tk only allows one thread, everything about the windows has to go through here."""
@@ -34,7 +39,10 @@ def main():
     handle_requests()
     root.mainloop()
 
-def start():
+def start(**functions):
+    """The functions let the windows change something in the program."""
+    global program
+    program = SimpleNamespace(**functions)
     threading.Thread(target=main, daemon=True).start()
 
 def scrolled(parent, kind, **options):
@@ -53,22 +61,27 @@ def scrolled(parent, kind, **options):
     return frame, widget
 
 class Window:
-    def __init__(self, title):
+    def __init__(self, title=""):
         self.top = tkinter.Toplevel(root, bg=skin.OLIVE)
         self.top.withdraw()
-        self.top.title(f"{title} - {tray.TITLE}")
+        self.top.title(f"{title} - {tray.TITLE}" if title else tray.TITLE)
         self.top.resizable(False, False)
         self.top.protocol("WM_DELETE_WINDOW", self.close)
         self.top.bind("<Escape>", lambda event: self.close())
         self.body = ttk.Frame(self.top)
         self.body.pack(fill="both", expand=True, padx=px(16), pady=px(14))
+        self.placed = False
 
     def show(self):
-        if self.top.state() == "withdrawn":
+        if not self.placed:
+            self.placed = True
             skin.title_bar(self.top)
-            left = (self.top.winfo_screenwidth() - self.top.winfo_reqwidth()) // 2
-            above = (self.top.winfo_screenheight() - self.top.winfo_reqheight()) // 3
-            self.top.geometry(f"+{left}+{above}")
+            width, height = self.top.winfo_reqwidth(), self.top.winfo_reqheight()
+            left = (self.top.winfo_screenwidth() - width) // 2
+            above = (self.top.winfo_screenheight() - height) // 3
+            # Without a size the scrollbar would make the main window wider.
+            size = f"{width}x{height}" if self.top.resizable()[0] else ""
+            self.top.geometry(f"{size}+{left}+{above}")
         self.top.deiconify()
         self.top.focus_force()
 
@@ -79,6 +92,8 @@ class Login(Window):
     """The main thread asks and waits for answers, the window itself lives in its own thread."""
 
     def __init__(self, username):
+        global login
+        login = self
         self.accounts, self.codes, self.closed = queue.SimpleQueue(), queue.SimpleQueue(), False
         run(self.build, username)
 
@@ -159,25 +174,157 @@ class Login(Window):
     def refuse_code(self, problem):
         self.change(lambda: self.turn_to(self.guard, self.code, problem=problem))
 
+class Main(Window):
+    def __init__(self):
+        super().__init__()
+        self.top.resizable(True, True)
+        self.seen = None
+
+        line = ttk.Frame(self.body)
+        line.pack(fill="x", pady=(0, px(8)))
+        self.status = ttk.Label(line)
+        self.status.pack(side="left")
+        self.totals = ttk.Label(line)
+        self.totals.pack(side="right")
+
+        line = ttk.Frame(self.body)
+        line.pack(side="bottom", fill="x", pady=(px(12), 0))
+        self.actions = [ttk.Button(line, width=12, command=command)
+                        for command in (self.open_profile, self.allow, self.block)]
+        for button in self.actions:
+            button.pack(side="left", padx=(0, px(6)))
+        ttk.Button(line, text="Settings", command=open_settings).pack(side="right")
+
+        frame, self.list = scrolled(self.body, ttk.Treeview, columns=("name", "time", "result"), show="headings",
+                                    selectmode="browse", height=12)
+        frame.pack(fill="both", expand=True)
+        for column, text, width in (("name", "Name", 230), ("time", "Invited", 110), ("result", "Result", 90)):
+            self.list.heading(column, text=text, anchor="w")
+            self.list.column(column, width=px(width), minwidth=px(60), stretch=column == "name")
+        self.empty = ttk.Label(self.list, text="Nobody has invited you yet.", background=skin.MOSS)
+        self.menu = tkinter.Menu(self.top, tearoff=False, **skin.MENU)
+
+        self.list.bind("<<TreeviewSelect>>", lambda event: self.update_actions())
+        self.list.bind("<Double-1>", lambda event: self.list.identify_row(event.y) and self.open_profile())
+        self.list.bind("<Return>", lambda event: self.open_profile())
+        self.list.bind("<Button-3>", self.show_menu)
+        self.top.update_idletasks()
+        self.top.minsize(self.top.winfo_reqwidth(), px(240))
+
+    def show(self):
+        super().show()
+        if self.seen is None:
+            self.list.focus_set()
+            self.refresh()
+
+    def close(self):
+        """The program keeps running, its icon opens the window again."""
+        self.top.after_cancel(self.next_refresh)
+        self.seen = None
+        self.top.withdraw()
+
+    def refresh(self):
+        self.next_refresh = self.top.after(500, self.refresh)
+        try:
+            state = os.stat(history.FILE)
+            now = state.st_mtime_ns, state.st_size
+        except OSError:
+            now = 0, 0
+        if now != self.seen:
+            self.seen = now
+            self.fill(history.read())
+        self.show_status()
+
+    def fill(self, entries):
+        selected, top = self.list.selection(), self.list.yview()[0]
+        self.entries = entries
+        self.list.delete(*self.list.get_children())
+        first = max(0, len(entries) - 1000)
+        for number, (when, result, _, name) in enumerate(entries[first:], first):
+            # The numbers never change, new invites are added to the end of the file.
+            self.list.insert("", 0, iid=number, values=(name, short_time(when), result.capitalize()))
+        selected = [number for number in selected if self.list.exists(number)]
+        self.list.selection_set(selected)
+        # The arrow keys start from here.
+        self.list.focus((selected or self.list.get_children() or ("",))[0])
+        self.list.yview_moveto(top)
+
+        self.blocked = history.blocked(entries)
+        rejected = sum(result == "rejected" for _, result, _, _ in entries)
+        self.totals.configure(text=f"{rejected} rejected, {len(self.blocked)} blocked" if entries else "")
+        if entries:
+            self.empty.place_forget()
+        else:
+            self.empty.place(x=px(5) + skin.edge, y=px(26))
+
+    def show_status(self):
+        self.status.configure(text=status.text, foreground=skin.BRASS if status.connected else skin.TEXT)
+        self.update_actions()
+
+    def person(self):
+        """Returns the SteamID64 and name in the selected line."""
+        selected = self.list.selection()
+        return self.entries[int(selected[0])][2:] if selected else (None, "")
+
+    def update_actions(self):
+        who, _ = self.person()
+        self.allowed = who and who in map(config.steam_id, config.load()["allowed"])
+        texts = ("Open profile", "Reject again" if self.allowed else "Never reject",
+                 "Unblock" if who in self.blocked else "Block")
+        for button, text, possible in zip(self.actions, texts, (who, who, who and status.connected)):
+            button.configure(text=text)
+            button.state(["!disabled" if possible else "disabled"])
+
+    def show_menu(self, event):
+        line = self.list.identify_row(event.y)
+        if line:
+            self.list.selection_set(line)
+            self.update_actions()
+            self.menu.delete(0, "end")
+            for button in self.actions:
+                self.menu.add_command(label=button.cget("text"), command=button.invoke,
+                                      state="disabled" if button.instate(["disabled"]) else "normal")
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    def open_profile(self):
+        who, _ = self.person()
+        if who:
+            os.startfile(f"https://steamcommunity.com/profiles/{who}")
+
+    def allow(self):
+        who, name = self.person()
+        people = [person for person in config.load()["allowed"] if config.steam_id(person) != who]
+        if not self.allowed:
+            people.append(" ".join(f"{who} {name}".replace(",", " ").split()))
+        try:
+            config.save(allowed=people)
+        except OSError as e:
+            show_problem(f"Could not write config.txt: {e.strerror}")
+        program.save()
+        self.update_actions()
+
+    def block(self):
+        who, name = self.person()
+        program.set_blocked(who, name, who not in self.blocked)
+
 class Settings(Window):
-    def __init__(self, account, on_save, on_log_out):
+    def __init__(self):
         super().__init__("Settings")
-        self.on_save, self.on_log_out = on_save, on_log_out
-        values = config.load()
+        self.values = values = config.load()
         body, note = self.body, dict(style="Note.TLabel", wraplength=px(430))
 
-        if account:
+        if status.account:
             line = ttk.Frame(body)
             line.pack(fill="x", pady=(0, px(14)))
-            ttk.Label(line, text=f"Logged in as {account}").pack(side="left")
+            ttk.Label(line, text=f"Logged in as {status.account}").pack(side="left")
             ttk.Button(line, text="Log out", command=self.log_out).pack(side="right")
 
         ttk.Label(body, text="Message to people who invite you").pack(anchor="w")
         self.message = ttk.Entry(body, width=60)
         self.message.insert(0, values["message"])
         self.message.pack(fill="x", pady=(px(4), px(5)))
-        ttk.Label(body, text="{name} becomes their name. Steam only delivers messages to friends, so people are accepted "
-                  "for a moment and removed right after. Leave it empty to reject them without accepting.",
+        ttk.Label(body, text="{name} becomes their name. Steam only delivers messages to friends, so people are "
+                  "accepted for a moment and removed right after. Leave it empty to reject them without accepting.",
                   **note).pack(anchor="w", pady=(0, px(12)))
 
         line = ttk.Frame(body)
@@ -228,24 +375,49 @@ class Settings(Window):
             self.problem.configure(text=f"'{wrong}' is not a SteamID64 or a steamcommunity.com/profiles link.",
                                    foreground=skin.BRASS)
             return
+        new = dict(message=self.message.get().strip(), allowed=people, online=self.checked("online"),
+                   block_after=int(self.limit.get() or 0) if self.checked("block") else 0)
         try:
-            config.save(message=self.message.get().strip(), allowed=people, online=self.checked("online"),
-                        block_after=int(self.limit.get() or 0) if self.checked("block") else 0)
+            # The list may have been changed in the main window meanwhile.
+            config.save(**{name: value for name, value in new.items() if value != self.values[name]})
         except OSError as e:
             self.problem.configure(text=f"Could not write config.txt: {e.strerror}", foreground=skin.BRASS)
             return
         if self.checked("autostart") != self.autostart:
             tray.toggle_autostart()
         self.close()
-        self.on_save()
+        program.save()
 
     def log_out(self):
         self.close()
-        self.on_log_out()
+        program.log_out()
 
-def open_settings(*args):
+def short_time(text):
+    try:
+        when = time.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return text
+    return time.strftime("%d %b %H:%M" if when.tm_year == time.localtime().tm_year else "%d %b %Y", when)
+
+def open_main():
+    global main_window
+    if login and not login.closed:
+        login.show()
+        return
+    main_window = main_window or Main()
+    main_window.show()
+
+def open_settings():
     global settings
     if settings and settings.top.winfo_exists():
         settings.show()
     else:
-        settings = Settings(*args)
+        settings = Settings()
+
+def show_status(text, connected, account):
+    status.text, status.connected, status.account = text, connected, account
+    if main_window and main_window.seen is not None:
+        main_window.show_status()
+
+def show_problem(text):
+    messagebox.showerror(tray.TITLE, text, parent=main_window.top if main_window else None)

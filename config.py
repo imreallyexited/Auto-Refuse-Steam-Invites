@@ -7,8 +7,8 @@ OPTIONS = {
     "username": ("username", "Put your Steam username here:", ""),
     "message": ("message", "Put your message to send to new invites here ({name} becomes their name, the invite is "
                 "accepted for a moment to deliver it, leave blank to only reject)", "I don't accept friend invites!"),
-    "allowed": ("never be rejected", "Put the SteamID64 of people who should never be rejected here (17 digits, separate "
-                "with commas)", ""),
+    "allowed": ("never be rejected", "Put the SteamID64 of people who should never be rejected here (17 digits, "
+                "separate with commas)", ""),
     "block_after": ("block someone", "Block someone after this many invites (0 = never)", "3"),
     "online": ("online", "Show you as online while the program is running? (yes/no)", "no"),
 }

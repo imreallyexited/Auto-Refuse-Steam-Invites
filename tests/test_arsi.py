@@ -84,8 +84,8 @@ class Login(ArsiTest):
 
     def test_refused_account_stops_the_program(self):
         self.run_app(steps=[{"logon": "AccountDisabled"}])
-        self.assertIn("LOGIN FAILED!", self.out)
-        self.assertIn("Press ENTER to exit", self.out)
+        self.assertEqual(self.report["problems"], ["Steam refused the login (AccountDisabled)."])
+        self.assertIn(self.report["problems"][0], self.out)
         self.assertNotIn("SUCCESS", self.out)
         self.assertEqual((self.result.returncode, self.err, self.report["connections"]), (0, "", 1))
         self.assertFalse((self.app / "ARSI.log").exists())
@@ -187,7 +187,7 @@ class SavedLogin(ArsiTest):
             with self.subTest(answers):
                 self.run_app(form=answers, **self.first)
                 self.assertEqual((self.report["end"], self.report["connections"], self.err), ("exit", 0, ""))
-                self.assertIn("LOGIN FAILED!", self.out)
+                self.assertEqual((len(set(self.report["windows"])), self.report["problems"]), (1, []))
                 self.assertFalse((self.app / "login.dat").exists())
 
     def test_ctrl_c_works_while_the_window_is_open(self):
@@ -234,7 +234,7 @@ class SavedLogin(ArsiTest):
     def test_background_stops_when_the_window_is_closed(self):
         self.run_app("--background", exe=PYTHONW, form=[None], saved_login=False)
         self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 0))
-        self.assertIn("LOGIN FAILED!", self.log())
+        self.assertIn("The login window was closed.", self.log())
 
 
 class Reconnect(ArsiTest):
@@ -326,7 +326,7 @@ class Reconnect(ArsiTest):
     def test_stops_when_another_copy_keeps_taking_over(self):
         self.run_app(steps=[{"kick": 60, "reason": "LogonSessionReplaced"}])
         self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 2))
-        self.assertIn("Another copy", self.out)
+        self.assertIn("Another copy", self.report["problems"][0])
         self.assertEqual((self.result.returncode, self.err), (0, ""))
 
     def test_background_logs_the_new_login(self):
@@ -335,9 +335,9 @@ class Reconnect(ArsiTest):
         self.assertEqual(self.report["events"], [["remove", B]])
         self.assertEqual(self.log().count("MODE: Auto-Refuse Invites is ACTIVE."), 2)
 
-    def test_background_stops_without_waiting_for_enter(self):
+    def test_background_stops_without_a_message(self):
         self.run_app("--background", exe=PYTHONW, steps=[{"kick": 60, "reason": "LogonSessionReplaced"}])
-        self.assertEqual((self.report["end"], self.report["connections"]), ("exit", 2))
+        self.assertEqual((self.report["end"], self.report["connections"], self.report["problems"]), ("exit", 2, []))
         self.assertIn("Another copy", self.log())
 
 
@@ -680,14 +680,13 @@ class Tray(ArsiTest):
     def test_icon_shows_the_status_and_goes_away(self):
         self.run_app(steps=[{"drop": 60}, {"kick": 60, "reason": "LogonSessionReplaced"}])
         self.assertEqual(self.report["end"], "exit")
-        operations = [operation for operation, _ in self.report["icon"]]
-        self.assertEqual((operations[0], operations[-1], operations.count("add")), ("add", "delete", 1))
+        self.assertEqual([operation for operation, _ in self.report["icon"] if operation != "modify"], ["add", "delete"])
         tips = " > ".join(tip.split("\n")[-1] for _, tip in self.report["icon"])
-        self.assertRegex(tips, "^Connecting.* > Connected as Test Account > Reconnecting.* > Connected as Test Account > ")
+        self.assertRegex(tips, "^Connecting.* > Connected as Test Account > Connecting.* > Connected as Test Account > ")
 
     def test_menu_without_files(self):
         self.run_app(clicks=[{"item": None}], until={"ok": 1}, linger=1)
-        self.assertEqual(self.report["menus"], [[["Settings", False], ["Stop", False]]])
+        self.assertEqual(self.report["menus"], [["Open", "Settings", "Stop"]])
 
     def test_opens_the_log_and_the_history(self):
         self.set_message("")
@@ -812,13 +811,14 @@ class Background(ArsiTest):
                      until={"ok": 1, "events": 3}, linger=0.6)
         self.assertIn("Rejected invite from Şüpheli 👋", self.log())
 
-    def test_error_ends_without_waiting_for_enter(self):
+    def test_unreadable_config_ends_the_program(self):
         (self.app / "config.txt").unlink()
         (self.app / "config.txt").mkdir()
-        self.run_app("--background", exe=PYTHONW)
-        self.assertEqual(self.report["end"], "exit")
-        self.assertIn("ERROR: An issue occurred while reading config", self.log())
-        self.assertNotIn("Press ENTER", self.log())
+        for args, messages in ((("--background",), 0), ((), 1)):
+            with self.subTest(args):
+                self.run_app(*args, exe=PYTHONW)
+                self.assertEqual((self.report["end"], len(self.report["problems"])), ("exit", messages))
+                self.assertIn("Could not read config.txt", self.log())
 
     def test_works_when_started_from_another_folder(self):
         other = self.dir / "other"
@@ -827,16 +827,159 @@ class Background(ArsiTest):
         self.assertIn("ACTIVE", self.log())
         self.assertEqual(list(other.iterdir()), [])
 
-    def test_windowless_build_opens_console_without_the_option(self):
-        self.run_app(exe=PYTHONW, until={"ok": 1})
-        self.assertNotEqual(self.report["console"], 0)
-        self.assertFalse((self.app / "ARSI.log").exists())
+    def test_windowless_build_opens_the_window_without_the_option(self):
+        for args, shown in (((), ["Auto-Refuse-Steam-Invites"]), (("--background",), [])):
+            with self.subTest(args):
+                self.run_app(*args, exe=PYTHONW, until={"ok": 1}, linger=0.8)
+                self.assertEqual((self.report["windows"], self.report["console"]), (shown, 0))
+                self.assertIn("ACTIVE", self.log())
 
-    def test_windowless_build_keeps_error_visible_until_enter(self):
-        start = time.monotonic()
-        self.run_app(exe=PYTHONW, steps=[{"logon": "AccountDisabled"}], press_enter=1.5)
-        self.assertEqual((self.result.returncode, self.report["end"]), (0, "exit"))
-        self.assertGreaterEqual(time.monotonic() - start, 1.5)
+
+class OneCopy(ArsiTest):
+    copies = 0
+
+    def start(self, *args, exe=PYTHONW, app=None, **scenario):
+        """Starts a copy and does not wait for it."""
+        self.copies += 1
+        path = self.dir / ("copy%d.json" % self.copies)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TEST_REPORT=str(path), TEST_SCENARIO=json.dumps(scenario))
+        app = app or self.app
+        return path, subprocess.Popen([str(exe), str(TESTS / "fake_steam.py"), str(app / "ARSI.py"), *args], cwd=app, env=env)
+
+    def reports(self, *copies):
+        for path, process in copies:
+            process.wait(60)
+        return [json.loads(path.read_text(encoding="utf-8")) for path, _ in copies]
+
+    def test_second_start_opens_the_window_of_the_first_copy(self):
+        for args, shown in (((), 1), (("--background",), 0)):
+            with self.subTest(args):
+                first = self.start("--background", until={"ok": 1}, linger=5)
+                time.sleep(2.5)
+                second = self.start(*args)
+                one, two = self.reports(first, second)
+                self.assertEqual((len(one["windows"]), one["end"], one["connections"]), (shown, "done", 1))
+                self.assertEqual((two["connections"], two["windows"], two["icon"]), (0, [], []))
+
+    def test_copies_started_together_do_not_fight(self):
+        one, two = self.reports(*[self.start(until={"ok": 1}, linger=4, any_token=True) for _ in range(2)])
+        self.assertEqual((one["connections"] + two["connections"], len(one["windows"] + two["windows"])), (1, 2))
+
+    def test_copy_in_another_folder_may_run_too(self):
+        other = self.dir / "other"
+        shutil.copytree(self.app, other)
+        for report in self.reports(*[self.start(app=app, until={"ok": 1}, linger=2) for app in (self.app, other)]):
+            self.assertEqual((report["connections"], report["logons"][0][0]), (1, "OK"))
+
+
+class MainWindow(ArsiTest):
+    people = [{"invites": [[A, "Ali, Veli"], [B, "Şüpheli 👋"]]}]
+
+    def setUp(self):
+        super().setUp()
+        self.set_message("")
+        self.history = self.app / "invites.log"
+
+    def use(self, *steps, people=None, **options):
+        self.run_app(steps=people or self.people, main=[{"events": 2, **step} for step in steps],
+                     **{"until": {"ok": 1}, "linger": 1.8 + 1.6 * len(steps), "deadline": 20, **options})
+        self.assertEqual(self.err, "")
+        return self.report["main"]
+
+    def allowed(self):
+        lines = (self.app / "config.txt").read_text(encoding="utf-8").splitlines()
+        return lines[next(i for i, line in enumerate(lines, 1) if KEYS["allowed"] in line)]
+
+    def test_shows_the_connection_and_new_invites(self):
+        shown, = self.use({})
+        self.assertEqual(sorted(shown["rows"]), [["Ali, Veli", "Rejected"], ["Şüpheli 👋", "Rejected"]])
+        self.assertEqual((shown["status"], shown["totals"]), ("Connected as Test Account", "2 rejected, 0 blocked"))
+        self.assertEqual(shown["buttons"], {"Open profile": False, "Never reject": False, "Block": False})
+
+    def test_newest_invite_is_on_top(self):
+        self.history.write_text("".join("%s | %s | https://steamcommunity.com/profiles/%d | %s\n" % line for line in (
+            ("2025-01-02 03:04:05", "rejected", C, "Old"), ("2025-01-02 03:04:06", "blocked", C, "Old"),
+            ("not a time", "rejected", C, "Broken"))), encoding="utf-8")
+        shown, = self.use({})
+        self.assertEqual(shown["rows"][2:], [["Old", "Blocked"], ["Old", "Rejected"]])
+        self.assertEqual((shown["times"][2:], shown["totals"]), (["02 Jan 2025"] * 2, "3 rejected, 1 blocked"))
+        self.assertRegex(shown["times"][0], r"^\d\d [A-Z][a-z]{2} \d\d:\d\d$")
+
+    def test_empty_history(self):
+        shown, = self.use({"events": 0}, people=[{}])
+        self.assertEqual((shown["rows"], shown["totals"]), ([], ""))
+
+    def test_opens_the_profile(self):
+        self.use({"select": "Şüpheli 👋", "press": "Open profile"})
+        self.assertEqual(self.report["opened"], [str(B)])
+
+    def test_someone_can_be_allowed_and_rejected_again(self):
+        self.configure(allowed=str(C))
+        first, second = self.use({"select": "Ali, Veli", "press": "Never reject"}, {"press": "Settings"},
+                                 settings=[{"press": "Cancel"}])
+        self.assertIn("Reject again", first["buttons"])
+        self.assertEqual(self.allowed(), "%d, %d Ali Veli" % (C, A))
+        self.assertEqual(self.report["settings"][0][1], "%d\n%d Ali Veli" % (C, A))
+        shown, = self.use({"events": 1, "select": "Ali, Veli", "press": "Reject again"})
+        self.assertEqual((self.allowed(), "Never reject" in shown["buttons"]), (str(C), True))
+
+    def test_allowed_person_is_left_alone_right_away(self):
+        self.use({"select": "Ali, Veli", "press": "Never reject", "after": 0.2},
+                 people=[{**self.people[0], "drop": 250}, *self.people], until={"ok": 2}, linger=1)
+        self.assertEqual(self.report["events"].count(["remove", A]), 1)
+        self.assertEqual(self.report["events"].count(["remove", B]), 2)
+
+    def test_someone_can_be_blocked_and_unblocked(self):
+        first, second = self.use({"select": "Ali, Veli", "press": "Block"}, {"select": "Ali, Veli", "press": "Unblock"})
+        self.assertEqual([event for event in self.report["events"] if event[0] != "remove"], [["block", A], ["unblock", A]])
+        self.assertEqual((first["rows"][0], first["totals"]), (["Ali, Veli", "Blocked"], "2 rejected, 1 blocked"))
+        self.assertEqual((second["rows"][0], second["totals"]), (["Ali, Veli", "Unblocked"], "2 rejected, 0 blocked"))
+        self.assertIn("Block", second["buttons"])
+        self.assertEqual(self.report["problems"], [])
+
+    def test_unblocked_person_is_not_blocked_by_the_next_invite(self):
+        self.configure(block="2")
+        with open(self.history, "a", encoding="utf-8") as f:
+            for result in ("rejected", "blocked", "unblocked"):
+                f.write("2026-01-02 03:04:05 | %s | https://steamcommunity.com/profiles/%d | Ali\n" % (result, A))
+        self.use({})
+        self.assertNotIn(["block", A], self.report["events"])
+
+    def test_refused_block_is_reported(self):
+        shown, = self.use({"select": "Ali, Veli", "press": "Block"}, block_result="AccessDenied")
+        self.assertEqual(self.report["problems"], ["Steam did not block Ali, Veli (AccessDenied)."])
+        self.assertEqual((len(shown["rows"]), "Block" in shown["buttons"]), (2, True))
+
+    def test_open_settings_do_not_undo_the_buttons(self):
+        self.use({"press": "Settings"}, {"select": "Ali, Veli", "press": "Never reject"}, {"press": "Settings"},
+                 settings=[{"message": "New", "press": None}, {"press": "Save"}])
+        self.assertEqual(self.allowed(), "%d Ali Veli" % A)
+        self.assertIn("\nNew\n", (self.app / "config.txt").read_text(encoding="utf-8"))
+
+    def test_login_window_comes_first(self):
+        self.run_app("--background", exe=PYTHONW, saved_login=False, clicks=[{"left": True, "offline": True}], deadline=2)
+        self.assertEqual(self.report["windows"], ["Log in - Auto-Refuse-Steam-Invites"] * 2)
+
+    def test_nobody_can_be_blocked_without_a_connection(self):
+        shown, = self.use({"select": "Ali, Veli"}, people=[{**self.people[0], "drop": 60, "offline": 1e6}])
+        self.assertEqual(shown["buttons"], {"Open profile": True, "Never reject": True, "Block": False})
+        self.assertEqual(shown["status"], "Could not reach Steam, trying again...")
+
+    def test_selection_stays_when_someone_new_comes(self):
+        first, second = self.use({"select": "Ali, Veli"}, {"events": 3},
+                                 people=[{**self.people[0], "drop": 250}, {"invites": [[C, "New"]]}])
+        self.assertEqual((len(second["rows"]), second["selected"]), (3, "Ali, Veli"))
+
+    def test_closing_the_window_does_not_stop_the_program(self):
+        self.run_app(steps=[{"drop": 250}, *self.people], main=[{"close": True, "after": 0.1}], until={"ok": 2, "events": 2},
+                     clicks=[{"left": True, "events": 2}], linger=1.5)
+        self.assertEqual((self.report["end"], len(self.report["windows"])), ("done", 2))
+
+    def test_status_says_when_the_next_try_is(self):
+        for result, reason in (("RateLimitExceeded", "Steam is busy"), ("Expired", "Login refused")):
+            with self.subTest(result):
+                shown, = self.use({"events": 0}, people=[{"logon": result}], until={"ok": 9}, deadline=3, speed=10)
+                self.assertRegex(shown["status"], r"^%s, next try at \d\d:\d\d$" % reason)
 
 
 if __name__ == "__main__":
