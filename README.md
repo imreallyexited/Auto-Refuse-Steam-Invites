@@ -30,6 +30,8 @@ This tool operates as a standalone executable and requires no installation. It i
     * You can choose after how many invites someone is blocked.
     * The program does not show you as online while it is running, unless you want it to.
     * Invites from the people in the list are never rejected and left for you to answer.
+    * In the **Countries** tab you can reject only the people from some countries or regions, or everyone except them.
+    * *Note: Steam only shows the country of people who wrote it on a public profile. Invites from everyone else are rejected.*
 
 5.  **Manage People (Optional)**
     Select someone in the window to open their profile, to never reject them again or to block and unblock them.
@@ -40,7 +42,7 @@ The password is never saved. Only an encrypted login is kept in `login.dat`, and
 
 The settings are saved to `config.txt`. You can also edit this file yourself while the program is closed.
 
-Every rejected invite is saved to `invites.log` with its time, the profile link and the name. Everything else the program does is written to `ARSI.log`.
+Every rejected invite is saved to `invites.log` with its time, the profile link, the country and the name. Everything else the program does is written to `ARSI.log`.
 
 ## To run in the background
 Tick **Start with Windows** in the settings. The program now starts in the background when you sign in.
@@ -53,10 +55,3 @@ No window opens in this mode unless you need to log in again. Click the icon nex
 3.  Run the tests with `python -m unittest discover -s tests`. They use a fake Steam server and never connect to the real one.
 
 Every push to `main` is tested and built on GitHub. Pushing a tag such as `v1.1` also publishes the executable on the Releases page.
-
-## Roadmap & Future Improvements
-
-The current release (Alpha) is focused on core functionality and stability. The following features are planned for upcoming updates to enhance usability and filtering capabilities:
-
-* **Geo-Location Filtering (Region Blocking):**
-    Implementation of advanced filtering logic to automatically reject friend requests based on the user's country of origin or region. This will allow for stricter control over incoming interactions.

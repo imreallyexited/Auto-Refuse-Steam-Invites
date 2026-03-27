@@ -11,6 +11,10 @@ OPTIONS = {
                 "separate with commas)", ""),
     "block_after": ("block someone", "Block someone after this many invites (0 = never)", "3"),
     "online": ("online", "Show you as online while the program is running? (yes/no)", "no"),
+    "reject_from": ("whose invites", "Whose invites should be rejected? (everyone, chosen = only people from the "
+                    "countries below, others = everyone except people from these countries)", "everyone"),
+    "countries": ("countries or regions", "Countries or regions for the line above (codes like TR and US or regions "
+                  "like Europe, separate with commas)", ""),
 }
 
 def read():
@@ -37,9 +41,12 @@ def value(lines, words):
 def load():
     lines = read()
     values = {name: value(lines, words) if lines else default for name, (words, _, default) in OPTIONS.items()}
-    values["allowed"] = [" ".join(person.split()) for person in values["allowed"].split(",") if person.strip()]
+    for name in ("allowed", "countries"):
+        values[name] = [" ".join(entry.split()) for entry in values[name].split(",") if entry.strip()]
     values["block_after"] = int(values["block_after"]) if values["block_after"].isdecimal() else 0
     values["online"] = values["online"].lower() == "yes"
+    reject_from = values["reject_from"].lower()
+    values["reject_from"] = reject_from if reject_from in ("chosen", "others") else "everyone"
     return values
 
 def save(**changes):

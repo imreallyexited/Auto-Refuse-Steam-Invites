@@ -51,7 +51,7 @@ start, tick = time.time(), time.monotonic()
 
 report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
                               "icon", "menus", "opened", "form", "settings", "windows", "main", "problems")}
-report.update(connections=0, lookups=0, pongs=0)
+report.update(connections=0, lookups=0, pongs=0, pages=[])
 
 names = {OWN_ID: "Test Account"}
 relations = {}
@@ -178,6 +178,20 @@ def web_api(interface, method, version=1, params=None, caller=None, **kwargs):
     if now() < offline_until:
         raise requests.ConnectionError("no network")
     return {"response": {"serverlist": [{"endpoint": "127.0.0.1:%d" % server.server_port}]}}
+
+
+def profile_page(url, timeout):
+    """The part of a profile on steamcommunity.com with the country."""
+    steam_id = int(url.removeprefix("https://steamcommunity.com/profiles/").strip("/"))
+    report["pages"].append(steam_id)
+    real_sleep(scenario.get("slow_pages", 0) * patience)
+    problem = scenario["page_problems"].pop(0) if scenario.get("page_problems") else None
+    if problem == "offline":
+        raise requests.ConnectionError("no network")
+    country = scenario.get("countries", {}).get(str(steam_id), "")
+    flag = '<img class="profile_flag" src="https://community.fastly.steamstatic.com/public/images/countryflags/%s.gif">'
+    fake = "&lt;img class=&quot;profile_flag&quot; src=&quot;/countryflags/us.gif&quot;&gt;"
+    return SimpleNamespace(ok=not problem, text="<bdi>%s</bdi>\n%s" % (fake, flag % country.lower() if country else ""))
 
 
 # Steam server
@@ -342,6 +356,8 @@ def answer_login(connection, step, body):
     connection.send(msg)
     if "ping" in step:
         connection.send_frame(9, b"still there?")
+    for steam_id in step.get("withdrawn_before", []):
+        relations.pop(steam_id, None)
     for key, relation in (("friends", FRIEND), ("invites", PENDING), ("own_invites", INVITED_BY_US)):
         for steam_id, name in step.get(key, []):
             names[steam_id] = name
@@ -352,6 +368,8 @@ def answer_login(connection, step, body):
     send_relations(connection, False, *relations.items(), *groups)
     for steam_id in step.get("withdraw", []):
         change_relation(connection, steam_id, 0)
+    for steam_id in step.get("accepted_elsewhere", []):
+        change_relation(connection, steam_id, FRIEND)
     gevent.spawn(after_login, connection, step)
 
 
@@ -487,12 +505,22 @@ def use_settings(window, changes):
                  and str(widget.cget("variable")) == name).invoke()
     if "limit" in changes:
         fill(window.limit, changes["limit"])
+    if "reject_from" in changes:
+        next(widget for widget in descendants(window.top) if widget.winfo_class() == "TRadiobutton"
+             and str(widget.cget("value")) == changes["reject_from"]).invoke()
+    for line in changes.get("tick", []):
+        window.tick(line)
+    report["ticks"] = {line: skin.boxes[window.tree.instate(["!disabled"])].index(
+        next(image for image in skin.images if str(image) == str(window.tree.item(line, "image")[0])))
+        for line in (*window.tree.get_children(), "TR", "DE")}
     report["settings"].append([window.message.get(), window.people.get("1.0", "end-1c"), window.limit.get(),
                                window.limit.instate(["!disabled"]), window.checked("online"), window.checked("autostart")])
     buttons = {widget.cget("text"): widget for widget in descendants(window.top) if widget.winfo_class() == "TButton"}
     if changes.get("press", "Save"):
         buttons[changes.get("press", "Save")].invoke()
-    report["problem"] = window.problem.cget("text") if window.top.winfo_exists() else None
+    if window.top.winfo_exists():
+        report["problem"], report["hint"] = window.problem.cget("text"), window.hint.cget("text")
+        report["tab"] = window.tabs.tab(window.tabs.select(), "text")
 
 
 def descendants(widget):
@@ -535,7 +563,8 @@ def note_main_window(window):
     report["main"].append({
         "rows": [[window.list.set(line, "name"), window.list.set(line, "result")] for line in window.list.get_children()],
         "times": [window.list.set(line, "time") for line in window.list.get_children()],
-        "selected": window.person()[1], "status": window.status.cget("text"), "totals": window.totals.cget("text"),
+        "countries": [window.list.set(line, "country") for line in window.list.get_children()],
+        "selected": window.person()[2], "status": window.status.cget("text"), "totals": window.totals.cget("text"),
         "buttons": {button.cget("text"): not button.instate(["disabled"]) for button in window.actions}})
 
 
@@ -616,6 +645,7 @@ def fake_exit(code):
 
 gevent.sleep, EventEmitter.wait_event, time.time = fast_sleep, fast_wait, now
 webapi.get = webapi.post = web_api
+requests.get = profile_page
 os._exit, os.startfile = fake_exit, lambda path: report["opened"].append(os.path.basename(path))
 tkinter.Wm.deiconify = lambda window: None
 ctypes.windll.user32.MessageBoxW = lambda window, text, *args: report["problems"].append(text)
@@ -623,6 +653,7 @@ if scenario.get("without_message_module"):
     sys.modules["steam.protobufs.steammessages_friendmessages_pb2"] = None
 
 sys.path.insert(0, FOLDER)
+import skin
 import steam_login
 import steam_socket
 import tray

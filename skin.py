@@ -14,6 +14,7 @@ MENU = dict(bg=OLIVE, fg=TEXT, activebackground=MUSTARD, activeforeground=WHITE,
 
 scale = edge = 1
 images = []
+boxes = {}
 
 # Windows would enlarge the windows itself otherwise, which blurs them.
 ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -42,7 +43,7 @@ def bevel(fill, upper, lower, size=24, ring=None):
         return lower if far <= edge else upper if near < edge else fill
     return picture(size, size, color)
 
-def mark(image, *points, thickness=1.9):
+def mark(image, *points, thickness=1.9, line=TEXT):
     """Copies an image and draws a line on it through points given in 13ths of its size."""
     size = image.width()
     unit = size / 13
@@ -52,10 +53,40 @@ def mark(image, *points, thickness=1.9):
         along = max(0, min(1, along))
         return ((x - start[0] - along * dx) ** 2 + (y - start[1] - along * dy) ** 2) ** 0.5
     def color(x, y):
-        away = min(distance((x + 0.5) / unit, (y + 0.5) / unit, *line) for line in zip(points, points[1:]))
+        away = min(distance((x + 0.5) / unit, (y + 0.5) / unit, *ends) for ends in zip(points, points[1:]))
         back = "#%02x%02x%02x" % image.get(x, y)
-        return mix(back, TEXT, max(0, min(1, (thickness / 2 - away) * unit + 0.5)))
+        return mix(back, line, max(0, min(1, (thickness / 2 - away) * unit + 0.5)))
     return picture(size, size, color)
+
+def circle(filled):
+    center = px(13) / 2
+    def cover(distance):
+        return max(0, min(1, distance + 0.5))
+    def color(x, y):
+        dx, dy = x + 0.5 - center, y + 0.5 - center
+        away = (dx * dx + dy * dy) ** 0.5
+        inside = mix(DARK if dx + dy < 0 else LIGHT, MOSS, cover(center - edge - away))
+        return mix(OLIVE, mix(inside, TEXT, cover(center / 3 - away) if filled else 0), cover(center - away))
+    return picture(px(13), px(13), color)
+
+def cross(across, down):
+    """The plus or minus in front of a line in a list, without a background."""
+    size = px(9) // 2 * 2 + 1
+    image = tkinter.PhotoImage(width=size, height=size)
+    middle = size // 2, size // 2 + 1
+    if across:
+        image.put(TEXT, to=(0, middle[0], size, middle[1]))
+    if down:
+        image.put(TEXT, to=(middle[0], 0, middle[1], size))
+    images.append(image)
+    return image
+
+def with_margin(image):
+    """Keeps the text in a list away from the box in front of it."""
+    wide = tkinter.PhotoImage(width=image.width() + px(5), height=image.height())
+    wide.tk.call(wide, "copy", image)
+    images.append(wide)
+    return wide
 
 def apply(root):
     global scale, edge
@@ -87,16 +118,33 @@ def apply(root):
                     selectbackground=MUSTARD, selectforeground=WHITE, selectborderwidth=0)
 
     box = bevel(MOSS, DARK, LIGHT, size=13)
-    style.element_create("Skin.box", "image", box, ("selected", mark(box, (3.6, 6.4), (5.7, 8.7), (9.7, 4))),
-                         width=px(20), sticky="w")
-    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nsew", "children": [
-        ("Skin.box", {"side": "left"}),
-        ("Checkbutton.focus", {"side": "left", "children": [("Checkbutton.label", {"sticky": "nsew"})]})]})])
-    style.configure("TCheckbutton", focuscolor=OLIVE, focusthickness=edge, padding=(0, px(2)))
-    style.map("TCheckbutton", focuscolor=[("focus", BRASS)])
+    tick, dash = ((3.6, 6.4), (5.7, 8.7), (9.7, 4)), ((4, 6.5), (9, 6.5))
+    for enabled, line in ((True, TEXT), (False, FADED)):
+        images_of_tree = box, mark(box, *dash, line=line), mark(box, *tick, line=line)
+        boxes[enabled] = [with_margin(image) for image in images_of_tree]
     style.map(".", foreground=[("disabled", FADED)])
-    for name in ("TButton", "TCheckbutton"):
+    for name, off, on in (("Checkbutton", box, mark(box, *tick)), ("Radiobutton", circle(False), circle(True))):
+        style.element_create(f"Skin.{name}", "image", off, ("selected", on), width=px(20), sticky="w")
+        style.layout(f"T{name}", [(f"{name}.padding", {"sticky": "nsew", "children": [
+            (f"Skin.{name}", {"side": "left"}),
+            (f"{name}.focus", {"side": "left", "children": [(f"{name}.label", {"sticky": "nsew"})]})]})])
+        style.configure(f"T{name}", focuscolor=OLIVE, focusthickness=edge, padding=(0, px(2)))
+        style.map(f"T{name}", focuscolor=[("focus", BRASS)])
+    for name in ("TButton", "TCheckbutton", "TRadiobutton"):
         style.map(name, foreground=[("disabled", FADED), ("active", WHITE)])
+
+    style.element_create("Skin.client", "image", bevel(OLIVE, LIGHT, DARK, size=64), border=edge, sticky="nsew")
+    style.layout("TNotebook", [("Skin.client", {"sticky": "nsew"})])
+    style.configure("TNotebook", tabmargins=(px(6), px(2), px(6), 0), padding=edge)
+    # The front tab covers the line between itself and the page.
+    size = px(24)
+    tab = picture(size, size, lambda x, y: DARK if x >= size - edge else LIGHT if min(x, y) < edge else OLIVE)
+    style.element_create("Skin.tab", "image", tab, border=edge, sticky="nsew")
+    style.layout("TNotebook.Tab", [("Skin.tab", {"sticky": "nsew", "children": [
+        ("Notebook.padding", {"sticky": "nsew", "children": [("Notebook.label", {"sticky": "w"})]})]})])
+    style.configure("TNotebook.Tab", padding=(px(8), px(3), px(20), px(3)))
+    style.map("TNotebook.Tab", foreground=[("selected", BRASS), ("active", WHITE)],
+              expand=[("selected", (px(2), px(2), px(2), edge))])
 
     raised, pressed = bevel(OLIVE, LIGHT, DARK, size=16), bevel(OLIVE, DARK, LIGHT, size=16)
     for name, points in (("up", [(4, 7.6), (6.5, 5.1), (9, 7.6)]), ("down", [(4, 5.4), (6.5, 7.9), (9, 5.4)])):
@@ -108,10 +156,16 @@ def apply(root):
         ("Skin.uparrow", {"side": "top"}), ("Skin.downarrow", {"side": "bottom"}),
         ("Skin.thumb", {"expand": True, "sticky": "nsew"})]})])
 
+    # user2 means that nothing is below a line and user1 that it is open, but on Windows only !user1 works.
+    style.element_create("Skin.indicator", "image", cross(True, False), ("user2", cross(False, False)),
+                         ("!user1", cross(True, True)), width=px(18), sticky="")
+    style.layout("Item", [("Treeitem.padding", {"sticky": "nsew", "children": [
+        ("Skin.indicator", {"side": "left", "sticky": ""}), ("Treeitem.image", {"side": "left", "sticky": ""}),
+        ("Treeitem.text", {"side": "left", "sticky": ""})]})])
     style.layout("Treeview", [("Treeview.treearea", {"sticky": "nsew"})])
     style.configure("Treeview", background=MOSS, fieldbackground=MOSS, rowheight=px(20))
-    style.map("Treeview", background=[("selected", "focus", MUSTARD), ("selected", DARK)],
-              foreground=[("selected", WHITE)])
+    style.map("Treeview", background=[("disabled", MOSS), ("selected", "focus", MUSTARD), ("selected", DARK)],
+              foreground=[("disabled", FADED), ("selected", WHITE)])
     # Tk adds 4 pixels itself.
     style.configure("Cell", padding=(px(5) + edge - 4, 0))
     style.element_create("Skin.heading", "image", bevel(OLIVE, LIGHT, DARK), border=edge, sticky="nsew",

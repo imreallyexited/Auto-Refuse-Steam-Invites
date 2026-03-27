@@ -17,7 +17,8 @@ A, B, C = 76561198000000002, 76561198000000003, 76561198000000004
 CHAT_MESSAGE = 1
 INVISIBLE, ONLINE = 7, 1
 KEYS = {"username": "username", "message": "message", "online": "online",
-        "allowed": "never be rejected", "block": "block someone"}
+        "allowed": "never be rejected", "block": "block someone", "reject_from": "whose invites",
+        "countries": "countries or regions"}
 OLD_CONFIG = """// Put your Steam username here:
 username
 // Put your Steam password here:
@@ -468,12 +469,18 @@ class Config(ArsiTest):
 
     def test_everything_saved_is_read_back(self):
         values = {"username": "someone", "message": "//Şu an {name}, olmaz 👋", "allowed": ["%d Ali" % A, str(B)],
-                  "block_after": 0, "online": True}
+                  "block_after": 0, "online": True, "reject_from": "others", "countries": ["TR", "North America"]}
         for start in ("shipped", "missing"):
             with self.subTest(start):
                 self.assertEqual({**self.save(**values), **values}, self.config("config.load()"))
                 self.assertEqual(self.config("config.load()")["message"], values["message"])
                 (self.app / "config.txt").unlink()
+
+    def test_unknown_answer_means_everyone(self):
+        for value, expected in (("", "everyone"), ("something else", "everyone"), ("Chosen", "chosen")):
+            with self.subTest(value):
+                self.configure(reject_from=value)
+                self.assertEqual(self.config("config.load()")["reject_from"], expected)
 
     def test_saving_keeps_everything_else_in_the_file(self):
         (self.app / "config.txt").write_text(OLD_CONFIG, encoding="utf-8")
@@ -497,11 +504,12 @@ class Config(ArsiTest):
 
 
 class Settings(ArsiTest):
-    def change(self, *, steps=({},), linger=1, **changes):
-        self.run_app(steps=steps, clicks=[{"item": "Settings"}], settings=[changes], until={"ok": len(steps)}, linger=linger)
+    def change(self, *, steps=({},), linger=1, countries=None, **changes):
+        self.run_app(steps=steps, clicks=[{"item": "Settings"}], settings=[changes], until={"ok": len(steps)}, linger=linger,
+                     countries=countries or {})
 
     def value(self, name):
-        lines = (self.app / "config.txt").read_text(encoding="utf-8").splitlines()
+        lines = (self.app / "config.txt").read_text(encoding="utf-8").splitlines() + [""]
         return lines[next(i for i, line in enumerate(lines, 1) if line.startswith("//") and KEYS[name] in line.lower())]
 
     def test_shows_what_is_in_the_file(self):
@@ -545,6 +553,31 @@ class Settings(ArsiTest):
                 self.change(message="New", people="%d\n%s" % (B, wrong))
                 self.assertEqual(self.report["problem"], "'%s' is not a SteamID64 or a steamcommunity.com/profiles link." % wrong)
                 self.assertEqual((self.value("message"), self.value("allowed")), (Message.text, ""))
+                self.assertEqual(self.report["tab"], "General")
+
+    def test_countries_can_be_ticked(self):
+        self.change(reject_from="chosen", tick=["Europe", "DE", "US"])
+        self.assertEqual((self.report["ticks"]["Europe"], self.report["ticks"]["DE"], self.report["ticks"]["TR"]), (1, 0, 2))
+        saved = self.value("countries").split(", ")
+        self.assertEqual((self.value("reject_from"), len(saved)), ("chosen", 54))
+        self.assertTrue({"TR", "US", "FR"} <= set(saved) and "DE" not in saved)
+
+        self.change(tick=["Europe", "US", "Asia", "Asia"])
+        self.assertEqual((self.value("countries"), self.report["ticks"]["Europe"]), ("Europe", 2))
+
+    def test_countries_are_used_right_away(self):
+        self.change(steps=[{"drop": 80}, {"invites": [[A, "Turk"], [B, "Hidden"]]}], countries={A: "TR"}, linger=1.5,
+                    reject_from="others", tick=["TR"], message="")
+        self.assertEqual(self.report["events"], [["remove", B]])
+
+    def test_ticks_are_ignored_while_everyone_is_rejected(self):
+        self.change(tick=["Europe"])
+        self.assertEqual((self.report["ticks"]["Europe"], self.value("countries")), (0, ""))
+
+    def test_choosing_no_country_is_not_saved(self):
+        self.change(reject_from="chosen", message="New")
+        self.assertEqual((self.report["hint"], self.report["tab"]), ("Tick at least one country or region.", "Countries"))
+        self.assertEqual((self.value("reject_from"), self.value("message")), ("everyone", Message.text))
 
     def test_cancel_changes_nothing(self):
         before = (self.app / "config.txt").read_bytes()
@@ -614,7 +647,7 @@ class History(ArsiTest):
             self.run_app(steps=self.stranger, until={"ok": 1, "events": 1})
             self.assertEqual(len(self.lines()), count)
         self.assertRegex(self.lines()[-1], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| rejected \| "
-                                           r"https://steamcommunity\.com/profiles/%d \| Şüpheli 👋$" % A)
+                                           r"https://steamcommunity\.com/profiles/%d \| - \| Şüpheli 👋$" % A)
 
     def test_blocks_on_the_chosen_invite_without_a_message(self):
         self.configure(block="3", message="Hi")
@@ -676,6 +709,70 @@ class History(ArsiTest):
         self.assertIn("steam.protobufs.steammessages_player_pb2", imported_modules())
 
 
+class Countries(ArsiTest):
+    people = [{"invites": [[A, "German"], [B, "Turk"], [C, "Hidden"]]}]
+    countries = {A: "DE", B: "TR"}
+
+    def setUp(self):
+        super().setUp()
+        self.set_message("")
+
+    def rejected(self, **options):
+        self.run_app(steps=self.people, countries=self.countries, until={"ok": 1}, **{"linger": 0.8, **options})
+        self.assertEqual(self.err, "")
+        return {event[1] for event in self.report["events"]}
+
+    def test_everyone_is_rejected_unless_asked(self):
+        for value in ("everyone", "", "something else"):
+            with self.subTest(value):
+                self.configure(reject_from=value, countries="TR")
+                self.assertEqual(self.rejected(), {A, B, C})
+
+    def test_country_is_saved_to_the_history(self):
+        self.rejected()
+        lines = (self.app / "invites.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sorted(line.split(" | ")[3:] for line in lines), [["-", "Hidden"], ["DE", "German"], ["TR", "Turk"]])
+
+    def test_only_the_chosen_countries(self):
+        for chosen in ("DE", "Germany", "Middle East, de"):
+            with self.subTest(chosen):
+                self.configure(reject_from="chosen", countries=chosen)
+                self.assertEqual(self.rejected(), {A, C})
+                self.assertIn("ALLOWED: Invite from Turk (Türkiye) is left for you.", self.out)
+
+    def test_everyone_except_the_chosen_countries(self):
+        self.configure(reject_from="Others", countries="tr")
+        self.assertEqual(self.rejected(), {A, C})
+        self.configure(countries="Europe")
+        self.assertEqual(self.rejected(), {C})
+
+    def test_wrong_country_is_reported(self):
+        self.configure(reject_from="others", countries="TR, Atlantis")
+        self.assertEqual(self.rejected(), {A, C})
+        self.assertIn("WARNING: 'Atlantis' is not a country or region.", self.out)
+
+    def test_profile_is_asked_again_after_a_problem(self):
+        self.configure(reject_from="others", countries="TR")
+        self.people = [{"invites": [[B, "Turk"]]}]
+        self.assertEqual(self.rejected(page_problems=["offline", "busy"], linger=1.5), set())
+        self.assertEqual(self.report["pages"], [B] * 3)
+
+    def test_unknown_country_is_rejected_in_the_end(self):
+        self.configure(reject_from="others", countries="TR")
+        self.people = [{"invites": [[B, "Turk"]]}]
+        self.assertEqual(self.rejected(page_problems=["offline"] * 3, linger=1.5), {B})
+
+    def test_table_is_complete(self):
+        code = "import countries, json; print(json.dumps([countries.REGIONS, countries.shorten(set(countries.NAMES))]))"
+        result = subprocess.run([str(PYTHON), "-B", "-c", code], cwd=self.app, capture_output=True, encoding="utf-8")
+        regions, everything = json.loads(result.stdout)
+        codes = [code for names in regions.values() for code in names]
+        self.assertEqual((len(codes), len(set(codes)), list(regions)), (250, 250, everything))
+        for names in regions.values():
+            for code, name in names.items():
+                self.assertRegex(code + " " + name, r"^[A-Z]{2} [^\W\d_][^,]+$")
+
+
 class Tray(ArsiTest):
     def test_icon_shows_the_status_and_goes_away(self):
         self.run_app(steps=[{"drop": 60}, {"kick": 60, "reason": "LogonSessionReplaced"}])
@@ -724,9 +821,16 @@ class Friends(ArsiTest):
         return self.report["events"].count(["remove", steamid])
 
     def test_never_sends_an_invite_to_anyone(self):
-        self.run_app(steps=[{**self.stranger, "withdraw": [A]}], until={"ok": 1, "events": 1}, linger=1)
-        self.assertNotIn(["add", A], self.report["events"])
-        self.assertEqual(self.report["friends"], [])
+        self.run_app(steps=[{**self.stranger, "withdraw": [A]}], until={"ok": 1}, linger=1)
+        self.assertEqual((self.report["events"], self.report["friends"]), ([], []))
+
+    def test_never_sends_an_invite_after_a_drop(self):
+        self.run_app(steps=[{**self.stranger, "drop": 20}, {"withdrawn_before": [A]}], slow_pages=0.7, until={"ok": 2}, linger=1.5)
+        self.assertEqual((self.report["pages"], self.report["events"]), ([A], []))
+
+    def test_someone_accepted_on_another_device_stays(self):
+        self.run_app(steps=[{**self.stranger, "accepted_elsewhere": [A]}], slow_pages=0.3, until={"ok": 1}, linger=1)
+        self.assertEqual((self.report["events"], self.report["friends"]), ([], [A]))
 
     def test_real_friends_are_left_alone(self):
         self.run_app(steps=[{**self.stranger, "friends": [[B, "Friend"]], "own_invites": [[C, "New"]], "drop": 90}, {}],
@@ -881,7 +985,7 @@ class MainWindow(ArsiTest):
         self.history = self.app / "invites.log"
 
     def use(self, *steps, people=None, **options):
-        self.run_app(steps=people or self.people, main=[{"events": 2, **step} for step in steps],
+        self.run_app(steps=people or self.people, main=[{"events": 2, **step} for step in steps], countries={A: "TR"},
                      **{"until": {"ok": 1}, "linger": 1.8 + 1.6 * len(steps), "deadline": 20, **options})
         self.assertEqual(self.err, "")
         return self.report["main"]
@@ -893,6 +997,7 @@ class MainWindow(ArsiTest):
     def test_shows_the_connection_and_new_invites(self):
         shown, = self.use({})
         self.assertEqual(sorted(shown["rows"]), [["Ali, Veli", "Rejected"], ["Şüpheli 👋", "Rejected"]])
+        self.assertEqual(sorted(shown["countries"]), ["", "Türkiye"])
         self.assertEqual((shown["status"], shown["totals"]), ("Connected as Test Account", "2 rejected, 0 blocked"))
         self.assertEqual(shown["buttons"], {"Open profile": False, "Never reject": False, "Block": False})
 
@@ -935,7 +1040,7 @@ class MainWindow(ArsiTest):
         self.assertEqual((first["rows"][0], first["totals"]), (["Ali, Veli", "Blocked"], "2 rejected, 1 blocked"))
         self.assertEqual((second["rows"][0], second["totals"]), (["Ali, Veli", "Unblocked"], "2 rejected, 0 blocked"))
         self.assertIn("Block", second["buttons"])
-        self.assertEqual(self.report["problems"], [])
+        self.assertEqual((second["countries"].count("Türkiye"), self.report["problems"]), (3, []))
 
     def test_unblocked_person_is_not_blocked_by_the_next_invite(self):
         self.configure(block="2")

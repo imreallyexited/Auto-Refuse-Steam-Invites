@@ -56,6 +56,7 @@ from steam.enums import EChatEntryType, EFriendRelationship, EPersonaState, ERes
 from steam.enums.emsg import EMsg
 
 import config
+import countries
 import history
 import steam_login
 import steam_socket
@@ -100,13 +101,16 @@ client.auto_discovery = False
 username, token = "", None
 
 def apply_settings():
-    global message, block_after, allowed
+    global message, block_after, allowed, reject_from, chosen_countries
     settings = config.load()
-    message, block_after = settings["message"], settings["block_after"]
+    message, block_after, reject_from = settings["message"], settings["block_after"], settings["reject_from"]
     allowed = set(map(config.steam_id, settings["allowed"])) - {None}
     for person in settings["allowed"]:
         if not config.steam_id(person):
             print(f"WARNING: '{person}' in the allow list is not a SteamID64.")
+    chosen_countries, unknown = countries.parse(settings["countries"])
+    for entry in unknown:
+        print(f"WARNING: '{entry}' is not a country or region.")
 
     # Offline would also turn off chat, which the message needs.
     client.persona_state = EPersonaState.Online if settings["online"] else EPersonaState.Invisible
@@ -147,11 +151,11 @@ def log_out():
     client.emit("log_out")
     client.disconnect()
 
-def set_blocked(steam_id, name, wanted):
+def set_blocked(steam_id, country, name, wanted):
     """Used by the buttons in the window."""
     result = block(steam_id, wanted)
     if result == EResult.OK:
-        history.add("blocked" if wanted else "unblocked", steam_id, name)
+        history.add("blocked" if wanted else "unblocked", steam_id, country, name)
         print(f"\nACTION: {'Blocked' if wanted else 'Unblocked'} {name}")
     else:
         windows.run(windows.show_problem, f"Steam did not {'block' if wanted else 'unblock'} {name} ({result.name}).")
@@ -210,13 +214,17 @@ def handle_logged_off(msg):
             fail("Another copy of this program is using the same account. Stopping this one.")
         last_replaced = time.time()
 
+def is_waiting(user):
+    # The list is empty while disconnected and new after that, only user.relationship could be outdated.
+    return user in client.friends and user.relationship == EFriendRelationship.RequestRecipient
+
 def send_message(user, user_id):
     try:
         # The library loads this by name, so PyInstaller only finds it here.
         import steam.protobufs.steammessages_friendmessages_pb2
 
         # Without a pending invite, add() would send one to them.
-        if user.relationship != EFriendRelationship.RequestRecipient:
+        if not is_waiting(user):
             return
 
         # Steam only delivers messages between friends.
@@ -266,6 +274,15 @@ def reject_invite(user):
         print(f"\nALLOWED: Invite from {user_id} is left for you.")
         return
 
+    country = countries.find(user.steam_id)
+    # Answered or withdrawn in the meantime
+    if not is_waiting(user):
+        return
+    if country and (reject_from == "chosen" and country not in chosen_countries
+                    or reject_from == "others" and country in chosen_countries):
+        print(f"\nALLOWED: Invite from {user_id} ({countries.NAMES.get(country, country)}) is left for you.")
+        return
+
     print(f"\nDETECTED: Invite from {user_id}")
     invites = history.times_rejected(user.steam_id) + 1
     unwanted = 0 < block_after <= invites
@@ -285,7 +302,7 @@ def reject_invite(user):
             result = "blocked"
         else:
             print(f"WARNING: Steam did not block {user_id} ({answer.name})")
-    history.add(result, user.steam_id, user_id)
+    history.add(result, user.steam_id, country, user_id)
 
 @client.friends.on("friend_removed")
 def forget_temporary_friend(user):

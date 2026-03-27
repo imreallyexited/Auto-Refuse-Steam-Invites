@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import gevent
 
 import config
+import countries
 import history
 import skin
 import tray
@@ -178,6 +179,7 @@ class Main(Window):
     def __init__(self):
         super().__init__()
         self.top.resizable(True, True)
+        self.top.unbind("<Escape>")
         self.seen = None
 
         line = ttk.Frame(self.body)
@@ -195,10 +197,11 @@ class Main(Window):
             button.pack(side="left", padx=(0, px(6)))
         ttk.Button(line, text="Settings", command=open_settings).pack(side="right")
 
-        frame, self.list = scrolled(self.body, ttk.Treeview, columns=("name", "time", "result"), show="headings",
-                                    selectmode="browse", height=12)
+        columns = ("name", "Name", 210), ("country", "Country", 130), ("time", "Invited", 100), ("result", "Result", 90)
+        frame, self.list = scrolled(self.body, ttk.Treeview, columns=[column for column, _, _ in columns],
+                                    show="headings", selectmode="browse", height=12)
         frame.pack(fill="both", expand=True)
-        for column, text, width in (("name", "Name", 230), ("time", "Invited", 110), ("result", "Result", 90)):
+        for column, text, width in columns:
             self.list.heading(column, text=text, anchor="w")
             self.list.column(column, width=px(width), minwidth=px(60), stretch=column == "name")
         self.empty = ttk.Label(self.list, text="Nobody has invited you yet.", background=skin.MOSS)
@@ -240,9 +243,10 @@ class Main(Window):
         self.entries = entries
         self.list.delete(*self.list.get_children())
         first = max(0, len(entries) - 1000)
-        for number, (when, result, _, name) in enumerate(entries[first:], first):
+        for number, (when, result, _, country, name) in enumerate(entries[first:], first):
             # The numbers never change, new invites are added to the end of the file.
-            self.list.insert("", 0, iid=number, values=(name, short_time(when), result.capitalize()))
+            self.list.insert("", 0, iid=number, values=(name, countries.NAMES.get(country, country), short_time(when),
+                                                        result.capitalize()))
         selected = [number for number in selected if self.list.exists(number)]
         self.list.selection_set(selected)
         # The arrow keys start from here.
@@ -250,7 +254,7 @@ class Main(Window):
         self.list.yview_moveto(top)
 
         self.blocked = history.blocked(entries)
-        rejected = sum(result == "rejected" for _, result, _, _ in entries)
+        rejected = sum(result == "rejected" for _, result, _, _, _ in entries)
         self.totals.configure(text=f"{rejected} rejected, {len(self.blocked)} blocked" if entries else "")
         if entries:
             self.empty.place_forget()
@@ -262,12 +266,12 @@ class Main(Window):
         self.update_actions()
 
     def person(self):
-        """Returns the SteamID64 and name in the selected line."""
+        """Returns the SteamID64, country and name in the selected line."""
         selected = self.list.selection()
-        return self.entries[int(selected[0])][2:] if selected else (None, "")
+        return self.entries[int(selected[0])][2:] if selected else (None, "", "")
 
     def update_actions(self):
-        who, _ = self.person()
+        who, _, _ = self.person()
         self.allowed = who and who in map(config.steam_id, config.load()["allowed"])
         texts = ("Open profile", "Reject again" if self.allowed else "Never reject",
                  "Unblock" if who in self.blocked else "Block")
@@ -287,12 +291,12 @@ class Main(Window):
             self.menu.tk_popup(event.x_root, event.y_root)
 
     def open_profile(self):
-        who, _ = self.person()
+        who, _, _ = self.person()
         if who:
             os.startfile(f"https://steamcommunity.com/profiles/{who}")
 
     def allow(self):
-        who, name = self.person()
+        who, _, name = self.person()
         people = [person for person in config.load()["allowed"] if config.steam_id(person) != who]
         if not self.allowed:
             people.append(" ".join(f"{who} {name}".replace(",", " ").split()))
@@ -304,55 +308,120 @@ class Main(Window):
         self.update_actions()
 
     def block(self):
-        who, name = self.person()
-        program.set_blocked(who, name, who not in self.blocked)
+        who, country, name = self.person()
+        program.set_blocked(who, country, name, who not in self.blocked)
 
 class Settings(Window):
     def __init__(self):
         super().__init__("Settings")
-        self.values = values = config.load()
-        body, note = self.body, dict(style="Note.TLabel", wraplength=px(430))
+        self.values = config.load()
+        self.note = dict(style="Note.TLabel", wraplength=px(430))
+        self.tabs = ttk.Notebook(self.body)
+        self.tabs.pack(fill="both", expand=True)
+        for title, build in (("General", self.build_general), ("Countries", self.build_countries)):
+            page = ttk.Frame(self.tabs, padding=px(14))
+            self.tabs.add(page, text=title)
+            build(page)
 
+        line = ttk.Frame(self.body)
+        line.pack(fill="x", pady=(px(12), 0))
+        ttk.Button(line, text="Cancel", command=self.close).pack(side="right")
+        ttk.Button(line, text="Save", command=self.save).pack(side="right", padx=px(6))
+        self.show()
+
+    def build_general(self, page):
         if status.account:
-            line = ttk.Frame(body)
+            line = ttk.Frame(page)
             line.pack(fill="x", pady=(0, px(14)))
             ttk.Label(line, text=f"Logged in as {status.account}").pack(side="left")
             ttk.Button(line, text="Log out", command=self.log_out).pack(side="right")
 
-        ttk.Label(body, text="Message to people who invite you").pack(anchor="w")
-        self.message = ttk.Entry(body, width=60)
-        self.message.insert(0, values["message"])
+        ttk.Label(page, text="Message to people who invite you").pack(anchor="w")
+        self.message = ttk.Entry(page, width=60)
+        self.message.insert(0, self.values["message"])
         self.message.pack(fill="x", pady=(px(4), px(5)))
-        ttk.Label(body, text="{name} becomes their name. Steam only delivers messages to friends, so people are "
+        ttk.Label(page, text="{name} becomes their name. Steam only delivers messages to friends, so people are "
                   "accepted for a moment and removed right after. Leave it empty to reject them without accepting.",
-                  **note).pack(anchor="w", pady=(0, px(12)))
+                  **self.note).pack(anchor="w", pady=(0, px(12)))
 
-        line = ttk.Frame(body)
+        line = ttk.Frame(page)
         line.pack(anchor="w")
-        self.check(line, "Block someone after", "block", values["block_after"], self.switch_limit).pack(side="left")
+        self.check(line, "Block someone after", "block", self.values["block_after"], self.switch_limit).pack(side="left")
         digits = root.register(lambda text: re.fullmatch(r"\d{0,3}", text) is not None)
         self.limit = ttk.Entry(line, width=3, validate="key", validatecommand=(digits, "%P"))
-        self.limit.insert(0, values["block_after"] or 3)
+        self.limit.insert(0, self.values["block_after"] or 3)
         self.limit.pack(side="left", padx=px(6))
         ttk.Label(line, text="invites").pack(side="left")
         self.switch_limit()
-        self.check(body, "Show me as online while the program is running", "online", values["online"]).pack(anchor="w")
+        self.check(page, "Show me as online while the program is running", "online",
+                   self.values["online"]).pack(anchor="w")
         self.autostart = tray.starts_with_windows()
-        self.check(body, "Start with Windows", "autostart", self.autostart).pack(anchor="w", pady=(px(2), px(14)))
+        self.check(page, "Start with Windows", "autostart", self.autostart).pack(anchor="w", pady=(px(2), px(14)))
 
-        ttk.Label(body, text="Never reject these people").pack(anchor="w")
-        frame, self.people = scrolled(body, tkinter.Text, width=1, height=5, wrap="none", undo=True,
+        ttk.Label(page, text="Never reject these people").pack(anchor="w")
+        frame, self.people = scrolled(page, tkinter.Text, width=1, height=5, wrap="none", undo=True,
                                       padx=px(5), pady=px(4), **skin.TEXT_BOX)
-        self.people.insert("1.0", "\n".join(values["allowed"]))
+        self.people.insert("1.0", "\n".join(self.values["allowed"]))
         self.people.bind("<Tab>", self.leave_people)
         frame.pack(fill="x", pady=(px(4), px(5)))
-        self.problem = ttk.Label(body, text="Write one SteamID64 or steamcommunity.com/profiles link on each line.",
-                                 **note)
-        self.problem.pack(anchor="w", pady=(0, px(14)))
+        self.problem = ttk.Label(page, text="Write one SteamID64 or steamcommunity.com/profiles link on each line.",
+                                 **self.note)
+        self.problem.pack(anchor="w")
 
-        ttk.Button(body, text="Cancel", command=self.close).pack(side="right")
-        ttk.Button(body, text="Save", command=self.save).pack(side="right", padx=px(6))
-        self.show()
+    def build_countries(self, page):
+        self.chosen, _ = countries.parse(self.values["countries"])
+        root.setvar("reject_from", self.values["reject_from"])
+        ttk.Label(page, text="Reject invites from").pack(anchor="w", pady=(0, px(2)))
+        for value, text in (("everyone", "Everyone"), ("chosen", "Only the countries below"),
+                            ("others", "Everyone except the countries below")):
+            ttk.Radiobutton(page, text=text, value=value, variable="reject_from",
+                            command=self.show_countries).pack(anchor="w")
+
+        frame, self.tree = scrolled(page, ttk.Treeview, show="tree", selectmode="browse", height=1)
+        frame.pack(fill="both", expand=True, pady=(px(8), px(5)))
+        for region, names in countries.REGIONS.items():
+            some = 0 < len(self.chosen & names.keys()) < len(names)
+            self.tree.insert("", "end", iid=region, text=region, open=some)
+            for code, name in names.items():
+                self.tree.insert(region, "end", iid=code, text=name)
+        self.tree.bind("<Button-1>", self.click_country)
+        self.tree.bind("<Double-1>", self.double_click_country)
+        self.tree.bind("<space>", lambda event: self.tick(self.tree.focus()))
+        self.hint = ttk.Label(page, text="Steam only shows the country of people who wrote it on a public profile. "
+                              "Invites from everyone else are rejected.", **self.note)
+        self.hint.pack(anchor="w")
+        self.show_countries()
+
+    def show_countries(self):
+        possible = root.getvar("reject_from") != "everyone"
+        self.tree.state(["!disabled" if possible else "disabled"])
+        none, some, all_of_them = skin.boxes[possible]
+        for region, names in countries.REGIONS.items():
+            ticked = self.chosen & names.keys()
+            self.tree.item(region, image=all_of_them if len(ticked) == len(names) else some if ticked else none)
+            for code in names:
+                self.tree.item(code, image=all_of_them if code in ticked else none)
+
+    def click_country(self, event):
+        on_box = self.tree.identify_element(event.x, event.y).endswith("image")
+        if on_box:
+            self.tick(self.tree.identify_row(event.y))
+        return on_box
+
+    def double_click_country(self, event):
+        line = self.tree.identify_row(event.y)
+        if self.click_country(event):
+            # Tk would also open the region.
+            return "break"
+        if line not in countries.REGIONS:
+            self.tick(line)
+        return None
+
+    def tick(self, line):
+        if line and self.tree.instate(["!disabled"]):
+            codes = set(countries.REGIONS.get(line, (line,)))
+            self.chosen = self.chosen - codes if codes <= self.chosen else self.chosen | codes
+            self.show_countries()
 
     def check(self, parent, text, name, value, command=""):
         root.setvar(name, bool(value))
@@ -368,20 +437,29 @@ class Settings(Window):
         event.widget.tk_focusNext().focus()
         return "break"
 
+    def complain(self, tab, label, text):
+        self.tabs.select(tab)
+        label.configure(text=text, foreground=skin.BRASS)
+
     def save(self):
         people = [" ".join(line.split()) for line in re.split("[,\n]", self.people.get("1.0", "end")) if line.strip()]
         wrong = next((person for person in people if not config.steam_id(person)), None)
+        reject_from = root.getvar("reject_from")
         if wrong:
-            self.problem.configure(text=f"'{wrong}' is not a SteamID64 or a steamcommunity.com/profiles link.",
-                                   foreground=skin.BRASS)
+            self.complain(0, self.problem, f"'{wrong}' is not a SteamID64 or a steamcommunity.com/profiles link.")
             return
+        if reject_from != "everyone" and not self.chosen:
+            self.complain(1, self.hint, "Tick at least one country or region.")
+            return
+
         new = dict(message=self.message.get().strip(), allowed=people, online=self.checked("online"),
-                   block_after=int(self.limit.get() or 0) if self.checked("block") else 0)
+                   block_after=int(self.limit.get() or 0) if self.checked("block") else 0,
+                   reject_from=reject_from, countries=countries.shorten(self.chosen))
         try:
             # The list may have been changed in the main window meanwhile.
             config.save(**{name: value for name, value in new.items() if value != self.values[name]})
         except OSError as e:
-            self.problem.configure(text=f"Could not write config.txt: {e.strerror}", foreground=skin.BRASS)
+            self.complain(0, self.problem, f"Could not write config.txt: {e.strerror}")
             return
         if self.checked("autostart") != self.autostart:
             tray.toggle_autostart()
