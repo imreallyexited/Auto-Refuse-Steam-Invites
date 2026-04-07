@@ -58,6 +58,7 @@ from steam.enums.emsg import EMsg
 import config
 import countries
 import history
+import profiles
 import steam_login
 import steam_socket
 import windows
@@ -101,9 +102,9 @@ client.auto_discovery = False
 username, token = "", None
 
 def apply_settings():
-    global message, block_after, allowed, reject_from, chosen_countries
+    global settings, message, block_after, allowed, chosen_countries
     settings = config.load()
-    message, block_after, reject_from = settings["message"], settings["block_after"], settings["reject_from"]
+    message, block_after = settings["message"], settings["block_after"]
     allowed = set(map(config.steam_id, settings["allowed"])) - {None}
     for person in settings["allowed"]:
         if not config.steam_id(person):
@@ -259,6 +260,20 @@ def block(steam_id, wanted=True):
         print(f"ERROR: Could not block or unblock. Reason: {e}")
         return EResult.Fail
 
+def find_reasons(profile):
+    """Returns why someone is rejected while not everyone is, the invite is left for the user without a reason."""
+    kinds = ("vac", "VAC ban"), ("private", "private profile")
+    reasons = [text for kind, text in kinds if kind in settings["accounts"] and getattr(profile, kind)]
+    if profile.level is not None and profile.level < settings["min_level"]:
+        reasons.append(f"level {profile.level}")
+
+    country = countries.NAMES.get(profile.country, profile.country)
+    if settings["reject_from"] == "others":
+        unwanted = profile.country not in chosen_countries
+    else:
+        unwanted = profile.country in chosen_countries or chosen_countries and not country
+    return reasons + [country or "no country"] if unwanted else reasons
+
 @client.friends.on("friend_invite")
 def handle_invite(user):
     rejections.spawn(reject_invite, user)
@@ -274,16 +289,18 @@ def reject_invite(user):
         print(f"\nALLOWED: Invite from {user_id} is left for you.")
         return
 
-    country = countries.find(user.steam_id)
+    everyone = settings["reject_from"] == "everyone"
+    profile = profiles.load(user.steam_id, account=settings["accounts"] and not everyone)
     # Answered or withdrawn in the meantime
     if not is_waiting(user):
         return
-    if country and (reject_from == "chosen" and country not in chosen_countries
-                    or reject_from == "others" and country in chosen_countries):
-        print(f"\nALLOWED: Invite from {user_id} ({countries.NAMES.get(country, country)}) is left for you.")
+    reasons = [] if everyone else find_reasons(profile)
+    if not everyone and not reasons:
+        country = countries.NAMES.get(profile.country, "no country")
+        print(f"\nALLOWED: Invite from {user_id} ({country}) is left for you.")
         return
 
-    print(f"\nDETECTED: Invite from {user_id}")
+    print(f"\nDETECTED: Invite from {user_id}" + (f" ({', '.join(reasons)})" if reasons else ""))
     invites = history.times_rejected(user.steam_id) + 1
     unwanted = 0 < block_after <= invites
     if message and not unwanted:
@@ -302,7 +319,7 @@ def reject_invite(user):
             result = "blocked"
         else:
             print(f"WARNING: Steam did not block {user_id} ({answer.name})")
-    history.add(result, user.steam_id, country, user_id)
+    history.add(result, user.steam_id, profile.country, user_id)
 
 @client.friends.on("friend_removed")
 def forget_temporary_friend(user):

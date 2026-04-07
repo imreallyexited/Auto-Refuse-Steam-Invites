@@ -123,8 +123,10 @@ def apply(root):
         images_of_tree = box, mark(box, *dash, line=line), mark(box, *tick, line=line)
         boxes[enabled] = [with_margin(image) for image in images_of_tree]
     style.map(".", foreground=[("disabled", FADED)])
-    for name, off, on in (("Checkbutton", box, mark(box, *tick)), ("Radiobutton", circle(False), circle(True))):
-        style.element_create(f"Skin.{name}", "image", off, ("selected", on), width=px(20), sticky="w")
+    for name, off, on, faded in (("Checkbutton", box, mark(box, *tick), mark(box, *tick, line=FADED)),
+                                 ("Radiobutton", circle(False), circle(True), circle(True))):
+        style.element_create(f"Skin.{name}", "image", off, ("disabled", "selected", faded), ("selected", on),
+                             width=px(20), sticky="w")
         style.layout(f"T{name}", [(f"{name}.padding", {"sticky": "nsew", "children": [
             (f"Skin.{name}", {"side": "left"}),
             (f"{name}.focus", {"side": "left", "children": [(f"{name}.label", {"sticky": "nsew"})]})]})])

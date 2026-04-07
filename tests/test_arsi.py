@@ -13,12 +13,12 @@ TESTS = pathlib.Path(__file__).resolve().parent
 PROGRAM = TESTS.parent
 PYTHON = pathlib.Path(sys.executable)
 PYTHONW = PYTHON.with_name("pythonw.exe")
-A, B, C = 76561198000000002, 76561198000000003, 76561198000000004
+A, B, C, D = 76561198000000002, 76561198000000003, 76561198000000004, 76561198000000005
 CHAT_MESSAGE = 1
 INVISIBLE, ONLINE = 7, 1
 KEYS = {"username": "username", "message": "message", "online": "online",
         "allowed": "never be rejected", "block": "block someone", "reject_from": "whose invites",
-        "countries": "countries or regions"}
+        "countries": "countries or regions", "accounts": "which accounts", "min_level": "steam level"}
 OLD_CONFIG = """// Put your Steam username here:
 username
 // Put your Steam password here:
@@ -469,7 +469,8 @@ class Config(ArsiTest):
 
     def test_everything_saved_is_read_back(self):
         values = {"username": "someone", "message": "//Şu an {name}, olmaz 👋", "allowed": ["%d Ali" % A, str(B)],
-                  "block_after": 0, "online": True, "reject_from": "others", "countries": ["TR", "North America"]}
+                  "block_after": 0, "online": True, "reject_from": "others", "countries": ["TR", "North America"],
+                  "accounts": ["vac", "private"], "min_level": 12}
         for start in ("shipped", "missing"):
             with self.subTest(start):
                 self.assertEqual({**self.save(**values), **values}, self.config("config.load()"))
@@ -574,10 +575,27 @@ class Settings(ArsiTest):
         self.change(tick=["Europe"])
         self.assertEqual((self.report["ticks"]["Europe"], self.value("countries")), (0, ""))
 
-    def test_choosing_no_country_is_not_saved(self):
-        self.change(reject_from="chosen", message="New")
-        self.assertEqual((self.report["hint"], self.report["tab"]), ("Tick at least one country or region.", "Countries"))
-        self.assertEqual((self.value("reject_from"), self.value("message")), ("everyone", Message.text))
+    def test_accounts_can_be_ticked(self):
+        self.change(reject_from="chosen", vac=True, private=True, level=True, min_level="12")
+        self.assertEqual([self.value(name) for name in ("reject_from", "accounts", "min_level", "countries")],
+                         ["chosen", "vac, private", "12", ""])
+        self.change(vac=False, level=False)
+        self.assertEqual((self.value("accounts"), self.value("min_level")), ("private", "0"))
+
+    def test_nothing_can_be_ticked_while_everyone_is_rejected(self):
+        self.change(vac=True, level=True)
+        self.assertEqual(self.report["can_tick"], [False] * 5)
+        self.assertEqual((self.value("accounts"), self.value("min_level")), ("", "0"))
+        self.change(reject_from="chosen", vac=True)
+        self.assertEqual(self.report["can_tick"], [True, True, True, False, True])
+
+    def test_choosing_nothing_is_not_saved(self):
+        for changes, hint in ((dict(reject_from="chosen"), "Tick at least one account or country."),
+                              (dict(reject_from="others", vac=True), "Tick at least one country or region.")):
+            with self.subTest(changes):
+                self.change(message="New", **changes)
+                self.assertEqual((self.report["hint"], self.report["tab"]), (hint, "Who to reject"))
+                self.assertEqual((self.value("reject_from"), self.value("message")), ("everyone", Message.text))
 
     def test_cancel_changes_nothing(self):
         before = (self.app / "config.txt").read_bytes()
@@ -773,6 +791,62 @@ class Countries(ArsiTest):
                 self.assertRegex(code + " " + name, r"^[A-Z]{2} [^\W\d_][^,]+$")
 
 
+class Accounts(ArsiTest):
+    names = {A: "New", B: "Banned", C: "Private", D: "Normal"}
+    accounts = {A: {"level": 0}, B: {"vac": 1, "level": 9}, C: {"privacy": "friendsonly"}, D: {"level": 10}}
+
+    def setUp(self):
+        super().setUp()
+        self.set_message("")
+
+    def rejected(self, **options):
+        self.run_app(steps=[{"invites": list(self.names.items())}], accounts=self.accounts, until={"ok": 1},
+                     **{"linger": 1, **options})
+        self.assertEqual(self.err, "")
+        return {event[1] for event in self.report["events"]}
+
+    def test_only_the_chosen_kinds_are_rejected(self):
+        for kinds, people in (("vac", {B}), ("Private", {C}), ("vac, private", {B, C}), ("x", set())):
+            with self.subTest(kinds):
+                self.configure(reject_from="chosen", accounts=kinds)
+                self.assertEqual(self.rejected(), people)
+        self.assertIn("ALLOWED: Invite from Normal (no country) is left for you.", self.out)
+
+    def test_low_level(self):
+        for level, people in (("10", {A, B}), ("1", {A}), ("0", set()), ("11", {A, B, D})):
+            with self.subTest(level):
+                self.configure(reject_from="chosen", min_level=level)
+                self.assertEqual(self.rejected(), people)
+
+    def test_reason_is_in_the_log(self):
+        self.configure(reject_from="chosen", accounts="vac", min_level="10")
+        self.rejected()
+        self.assertIn("DETECTED: Invite from Banned (VAC ban, level 9)", self.out)
+
+    def test_accounts_and_countries_together(self):
+        countries = {A: "TR", B: "TR", D: "DE"}
+        self.configure(reject_from="others", accounts="vac", countries="TR")
+        self.assertEqual(self.rejected(countries=countries), {B, C, D})
+        self.configure(reject_from="chosen", countries="DE")
+        self.assertEqual(self.rejected(countries=countries), {B, C, D})
+
+    def test_hidden_country_only_matters_when_a_country_is_chosen(self):
+        self.configure(reject_from="chosen", accounts="vac", countries="")
+        self.assertEqual(self.rejected(), {B})
+
+    def test_account_is_not_read_when_it_does_not_matter(self):
+        self.configure(reject_from="everyone", accounts="private, vac")
+        self.assertEqual((self.rejected(), self.report["xml"]), ({A, B, C, D}, []))
+        self.configure(reject_from="chosen", accounts="", countries="DE")
+        self.assertEqual((len(self.rejected()), self.report["xml"]), (4, []))
+
+    def test_unreadable_account_is_left_for_the_user(self):
+        self.configure(reject_from="chosen", accounts="vac, private", min_level="5")
+        self.names = {B: "Banned"}
+        self.assertEqual(self.rejected(page_problems=["offline"] * 6, linger=2), set())
+        self.assertEqual(self.rejected(page_problems=["busy"] * 5, linger=2), {B})
+
+
 class Tray(ArsiTest):
     def test_icon_shows_the_status_and_goes_away(self):
         self.run_app(steps=[{"drop": 60}, {"kick": 60, "reason": "LogonSessionReplaced"}])
@@ -966,7 +1040,7 @@ class OneCopy(ArsiTest):
                 self.assertEqual((two["connections"], two["windows"], two["icon"]), (0, [], []))
 
     def test_copies_started_together_do_not_fight(self):
-        one, two = self.reports(*[self.start(until={"ok": 1}, linger=4, any_token=True) for _ in range(2)])
+        one, two = self.reports(*[self.start(until={"ok": 1}, linger=5, any_token=True, slow_icon=2) for _ in range(2)])
         self.assertEqual((one["connections"] + two["connections"], len(one["windows"] + two["windows"])), (1, 2))
 
     def test_copy_in_another_folder_may_run_too(self):

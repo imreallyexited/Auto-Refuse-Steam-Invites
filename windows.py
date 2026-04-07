@@ -318,7 +318,7 @@ class Settings(Window):
         self.note = dict(style="Note.TLabel", wraplength=px(430))
         self.tabs = ttk.Notebook(self.body)
         self.tabs.pack(fill="both", expand=True)
-        for title, build in (("General", self.build_general), ("Countries", self.build_countries)):
+        for title, build in (("General", self.build_general), ("Who to reject", self.build_rejections)):
             page = ttk.Frame(self.tabs, padding=px(14))
             self.tabs.add(page, text=title)
             build(page)
@@ -347,9 +347,7 @@ class Settings(Window):
         line = ttk.Frame(page)
         line.pack(anchor="w")
         self.check(line, "Block someone after", "block", self.values["block_after"], self.switch_limit).pack(side="left")
-        digits = root.register(lambda text: re.fullmatch(r"\d{0,3}", text) is not None)
-        self.limit = ttk.Entry(line, width=3, validate="key", validatecommand=(digits, "%P"))
-        self.limit.insert(0, self.values["block_after"] or 3)
+        self.limit = self.number(line, self.values["block_after"] or 3)
         self.limit.pack(side="left", padx=px(6))
         ttk.Label(line, text="invites").pack(side="left")
         self.switch_limit()
@@ -368,17 +366,32 @@ class Settings(Window):
                                  **self.note)
         self.problem.pack(anchor="w")
 
-    def build_countries(self, page):
+    def build_rejections(self, page):
         self.chosen, _ = countries.parse(self.values["countries"])
         root.setvar("reject_from", self.values["reject_from"])
         ttk.Label(page, text="Reject invites from").pack(anchor="w", pady=(0, px(2)))
-        for value, text in (("everyone", "Everyone"), ("chosen", "Only the countries below"),
-                            ("others", "Everyone except the countries below")):
+        for value, text in (("everyone", "Everyone"), ("chosen", "Only the accounts and countries ticked below"),
+                            ("others", "Everyone except the countries ticked below")):
             ttk.Radiobutton(page, text=text, value=value, variable="reject_from",
-                            command=self.show_countries).pack(anchor="w")
+                            command=self.show_rejections).pack(anchor="w")
 
+        ttk.Label(page, text="Accounts").pack(anchor="w", pady=(px(10), px(2)))
+        line = ttk.Frame(page)
+        line.pack(anchor="w")
+        self.accounts = [self.check(line, text, kind, kind in self.values["accounts"]) for kind, text in (
+            ("vac", "Banned by VAC"), ("private", "Private profile"))]
+        level = ttk.Frame(line)
+        self.accounts.append(self.check(level, "Steam level below", "level", self.values["min_level"],
+                                        self.show_rejections))
+        self.accounts[-1].pack(side="left")
+        self.level = self.number(level, self.values["min_level"] or 5)
+        self.level.pack(side="left", padx=px(6))
+        for place, widget in enumerate((*self.accounts[:-1], level)):
+            widget.grid(row=place // 2, column=place % 2, sticky="w", padx=(0, px(20)))
+
+        ttk.Label(page, text="Countries").pack(anchor="w", pady=(px(8), 0))
         frame, self.tree = scrolled(page, ttk.Treeview, show="tree", selectmode="browse", height=1)
-        frame.pack(fill="both", expand=True, pady=(px(8), px(5)))
+        frame.pack(fill="both", expand=True, pady=(px(4), px(5)))
         for region, names in countries.REGIONS.items():
             some = 0 < len(self.chosen & names.keys()) < len(names)
             self.tree.insert("", "end", iid=region, text=region, open=some)
@@ -387,14 +400,16 @@ class Settings(Window):
         self.tree.bind("<Button-1>", self.click_country)
         self.tree.bind("<Double-1>", self.double_click_country)
         self.tree.bind("<space>", lambda event: self.tick(self.tree.focus()))
-        self.hint = ttk.Label(page, text="Steam only shows the country of people who wrote it on a public profile. "
-                              "Invites from everyone else are rejected.", **self.note)
+        self.hint = ttk.Label(page, text="Ticked accounts are rejected from every country. Once a country is ticked, "
+                              "people who do not show theirs on Steam are rejected too.", **self.note)
         self.hint.pack(anchor="w")
-        self.show_countries()
+        self.show_rejections()
 
-    def show_countries(self):
+    def show_rejections(self):
         possible = root.getvar("reject_from") != "everyone"
-        self.tree.state(["!disabled" if possible else "disabled"])
+        for widget in (*self.accounts, self.tree):
+            widget.state(["!disabled" if possible else "disabled"])
+        self.level.state(["!disabled" if possible and self.checked("level") else "disabled"])
         none, some, all_of_them = skin.boxes[possible]
         for region, names in countries.REGIONS.items():
             ticked = self.chosen & names.keys()
@@ -421,7 +436,7 @@ class Settings(Window):
         if line and self.tree.instate(["!disabled"]):
             codes = set(countries.REGIONS.get(line, (line,)))
             self.chosen = self.chosen - codes if codes <= self.chosen else self.chosen | codes
-            self.show_countries()
+            self.show_rejections()
 
     def check(self, parent, text, name, value, command=""):
         root.setvar(name, bool(value))
@@ -429,6 +444,12 @@ class Settings(Window):
 
     def checked(self, name):
         return root.getboolean(root.getvar(name))
+
+    def number(self, parent, value):
+        digits = root.register(lambda text: re.fullmatch(r"\d{0,3}", text) is not None)
+        field = ttk.Entry(parent, width=3, validate="key", validatecommand=(digits, "%P"))
+        field.insert(0, value)
+        return field
 
     def switch_limit(self):
         self.limit.state(["!disabled" if self.checked("block") else "disabled"])
@@ -448,13 +469,19 @@ class Settings(Window):
         if wrong:
             self.complain(0, self.problem, f"'{wrong}' is not a SteamID64 or a steamcommunity.com/profiles link.")
             return
-        if reject_from != "everyone" and not self.chosen:
+        accounts = [kind for kind in config.ACCOUNTS if self.checked(kind)]
+        min_level = int(self.level.get() or 0) if self.checked("level") else 0
+        if reject_from == "others" and not self.chosen:
             self.complain(1, self.hint, "Tick at least one country or region.")
+            return
+        if reject_from == "chosen" and not (self.chosen or accounts or min_level):
+            self.complain(1, self.hint, "Tick at least one account or country.")
             return
 
         new = dict(message=self.message.get().strip(), allowed=people, online=self.checked("online"),
                    block_after=int(self.limit.get() or 0) if self.checked("block") else 0,
-                   reject_from=reject_from, countries=countries.shorten(self.chosen))
+                   reject_from=reject_from, countries=countries.shorten(self.chosen), accounts=accounts,
+                   min_level=min_level)
         try:
             # The list may have been changed in the main window meanwhile.
             config.save(**{name: value for name, value in new.items() if value != self.values[name]})

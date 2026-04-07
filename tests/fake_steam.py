@@ -51,7 +51,7 @@ start, tick = time.time(), time.monotonic()
 
 report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
                               "icon", "menus", "opened", "form", "settings", "windows", "main", "problems")}
-report.update(connections=0, lookups=0, pongs=0, pages=[])
+report.update(connections=0, lookups=0, pongs=0, pages=[], xml=[])
 
 names = {OWN_ID: "Test Account"}
 relations = {}
@@ -180,18 +180,32 @@ def web_api(interface, method, version=1, params=None, caller=None, **kwargs):
     return {"response": {"serverlist": [{"endpoint": "127.0.0.1:%d" % server.server_port}]}}
 
 
-def profile_page(url, timeout):
-    """The part of a profile on steamcommunity.com with the country."""
+def profile_page(url, params, timeout):
+    """The parts of a profile on steamcommunity.com that matter, with a name that tries to fake them."""
     steam_id = int(url.removeprefix("https://steamcommunity.com/profiles/").strip("/"))
-    report["pages"].append(steam_id)
+    report["xml" if params else "pages"].append(steam_id)
     real_sleep(scenario.get("slow_pages", 0) * patience)
     problem = scenario["page_problems"].pop(0) if scenario.get("page_problems") else None
     if problem == "offline":
         raise requests.ConnectionError("no network")
+    account = scenario.get("accounts", {}).get(str(steam_id), {})
+    if params:
+        assert params == {"xml": 1}, params
+        fake = "<![CDATA[<privacyState>public</privacyState><vacBanned>0</vacBanned>\x01]]>"
+        fields = {"steamID": fake, "privacyState": account.get("privacy", "public"), "vacBanned": account.get("vac", 0),
+                  "summary": fake}
+        text = "".join("\t<%s>%s</%s>\r\n" % (name, value, name) for name, value in fields.items())
+        return SimpleNamespace(ok=not problem, text='<?xml version="1.0" encoding="UTF-8"?><profile>%s</profile>' % text)
+
     country = scenario.get("countries", {}).get(str(steam_id), "")
     flag = '<img class="profile_flag" src="https://community.fastly.steamstatic.com/public/images/countryflags/%s.gif">'
     fake = "&lt;img class=&quot;profile_flag&quot; src=&quot;/countryflags/us.gif&quot;&gt;"
-    return SimpleNamespace(ok=not problem, text="<bdi>%s</bdi>\n%s" % (fake, flag % country.lower() if country else ""))
+    level = ('<div class="persona_name persona_level">Level <div class="friendPlayerLevel lvl_0">'
+             '<span class="friendPlayerLevelNum">%s</span></div></div>')
+    friend = '<div class="friendPlayerLevel lvl_0"><span class="friendPlayerLevelNum">0</span></div>'
+    return SimpleNamespace(ok=not problem, text="\n".join((
+        "<bdi>%s</bdi>" % fake, flag % country.lower() if country else "",
+        level % account["level"] if "level" in account else '<div class="profile_private_info">', friend)))
 
 
 # Steam server
@@ -499,20 +513,23 @@ def use_settings(window, changes):
     if "people" in changes:
         window.people.delete("1.0", "end")
         window.people.insert("1.0", changes["people"])
-    for name in ("block", "online", "autostart"):
+    if "reject_from" in changes:
+        next(widget for widget in descendants(window.top) if widget.winfo_class() == "TRadiobutton"
+             and str(widget.cget("value")) == changes["reject_from"]).invoke()
+    for name in ("block", "online", "autostart", "vac", "private", "level"):
         if name in changes and changes[name] != window.checked(name):
             next(widget for widget in descendants(window.top) if widget.winfo_class() == "TCheckbutton"
                  and str(widget.cget("variable")) == name).invoke()
     if "limit" in changes:
         fill(window.limit, changes["limit"])
-    if "reject_from" in changes:
-        next(widget for widget in descendants(window.top) if widget.winfo_class() == "TRadiobutton"
-             and str(widget.cget("value")) == changes["reject_from"]).invoke()
+    if "min_level" in changes:
+        fill(window.level, changes["min_level"])
     for line in changes.get("tick", []):
         window.tick(line)
     report["ticks"] = {line: skin.boxes[window.tree.instate(["!disabled"])].index(
         next(image for image in skin.images if str(image) == str(window.tree.item(line, "image")[0])))
         for line in (*window.tree.get_children(), "TR", "DE")}
+    report["can_tick"] = [widget.instate(["!disabled"]) for widget in (*window.accounts, window.level, window.tree)]
     report["settings"].append([window.message.get(), window.people.get("1.0", "end-1c"), window.limit.get(),
                                window.limit.instate(["!disabled"]), window.checked("online"), window.checked("autostart")])
     buttons = {widget.cget("text"): widget for widget in descendants(window.top) if widget.winfo_class() == "TButton"}
@@ -574,6 +591,11 @@ def fake_notify(operation, data):
     report["icon"].append([("add", "modify", "delete")[operation], data.szTip])
     window.update(handle=data.hWnd, message=data.uCallbackMessage)
     return 1
+
+
+def slow_icon(icon):
+    time.sleep(scenario.get("slow_icon", 0) * patience)
+    real_icon(icon)
 
 
 def fake_popup(menu, flags, x, y, reserved, handle, rect):
@@ -666,6 +688,7 @@ windows.messagebox.showerror = lambda title, text, **options: report["problems"]
 tray.winreg = FakeRegistry()
 tray.shell32.Shell_NotifyIconW = (lambda *args: 0) if scenario.get("no_tray") else fake_notify
 tray.user32.TrackPopupMenu = fake_popup
+real_icon, tray.Icon.run = tray.Icon.run, slow_icon
 tray.user32.SetForegroundWindow = lambda handle: 1
 
 folder = os.getcwd()

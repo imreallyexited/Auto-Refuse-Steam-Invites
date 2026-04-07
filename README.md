@@ -30,8 +30,9 @@ This tool operates as a standalone executable and requires no installation. It i
     * You can choose after how many invites someone is blocked.
     * The program does not show you as online while it is running, unless you want it to.
     * Invites from the people in the list are never rejected and left for you to answer.
-    * In the **Countries** tab you can reject only the people from some countries or regions, or everyone except them.
-    * *Note: Steam only shows the country of people who wrote it on a public profile. Invites from everyone else are rejected.*
+    * In the **Who to reject** tab you can reject only some countries or regions, or everyone except them.
+    * Suspicious accounts can be rejected from every country: the ones that are banned by VAC, have a private profile or a low level.
+    * *Note: Steam only shows the country of people who wrote it on a public profile. Once you choose a country, invites from people without one are rejected. The level of private profiles is hidden too.*
 
 5.  **Manage People (Optional)**
     Select someone in the window to open their profile, to never reject them again or to block and unblock them.

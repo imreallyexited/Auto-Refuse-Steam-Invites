@@ -1,11 +1,5 @@
 import re
 
-import gevent
-import gevent.lock
-import requests
-
-PROFILE = "https://steamcommunity.com/profiles/{}/"
-FLAG = re.compile(r'class="profile_flag"[^>]*/countryflags/(\w\w)\.gif')
 REGIONS = {
     "Africa": """DZ Algeria, AO Angola, BJ Benin, BW Botswana, BF Burkina Faso, BI Burundi, CM Cameroon, CV Cape Verde,
         CF Central African Republic, TD Chad, KM Comoros, CG Congo, CD Congo (DRC), DJ Djibouti, EG Egypt,
@@ -51,9 +45,6 @@ REGIONS = {region: dict(re.split(r"\s+", country.strip(), maxsplit=1) for countr
            for region, text in REGIONS.items()}
 NAMES = {code: name for names in REGIONS.values() for code, name in names.items()}
 
-# Steam refuses many requests at once.
-one_at_a_time = gevent.lock.Semaphore()
-
 def parse(entries):
     """Returns the codes of all countries and regions in a list and the entries that are neither."""
     codes, unknown = set(), []
@@ -72,17 +63,3 @@ def shorten(codes):
     for region, names in REGIONS.items():
         entries += [region] if names.keys() <= codes else [code for code in names if code in codes]
     return entries
-
-def find(steam_id):
-    """Returns the code of the country on a public profile, nothing if there is none."""
-    for pause in (5, 30, 0):
-        with one_at_a_time:
-            try:
-                page = requests.get(PROFILE.format(steam_id), timeout=10)
-                if page.ok:
-                    flag = FLAG.search(page.text)
-                    return flag[1].upper() if flag else ""
-            except requests.RequestException:
-                pass
-        gevent.sleep(pause)
-    return ""
