@@ -13,7 +13,10 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 WM_COMMAND, WM_LBUTTONUP, WM_RBUTTONUP, WM_TRAY, WM_OPEN = 0x111, 0x202, 0x205, 0x8000, 0x8001
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
-NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 1, 2, 4, 16
+# Own icon, no sound, large icon and quiet while the user does not want to be disturbed
+INFO_FLAGS = 0x04 | 0x10 | 0x20 | 0x80
+NIN_BALLOONUSERCLICK = 0x405
 TPM_RIGHTBUTTON = 2
 ERROR_ALREADY_EXISTS = 183
 ASFW_ANY = 0xFFFFFFFF
@@ -91,9 +94,9 @@ class Icon:
         window_class = WNDCLASS(lpfnWndProc=self.window_procedure, hInstance=module, lpszClassName=TITLE)
         user32.RegisterClassW(ctypes.byref(window_class))
         self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
-        icon = wintypes.HICON()
-        shell32.ExtractIconExW(ICON, 0, None, ctypes.byref(icon), 1)
-        self.data.hIcon = icon
+        large, small = wintypes.HICON(), wintypes.HICON()
+        shell32.ExtractIconExW(ICON, 0, ctypes.byref(large), ctypes.byref(small), 1)
+        self.data.hIcon, self.data.hBalloonIcon = small, large
         self.data.hWnd = user32.CreateWindowExW(0, TITLE, os.getcwd(), 0, 0, 0, 0, 0, None, None, module, None)
         self.notify(NIM_ADD)
         msg = wintypes.MSG()
@@ -104,7 +107,7 @@ class Icon:
         shell32.Shell_NotifyIconW(operation, ctypes.byref(self.data))
 
     def handle(self, window, message, wparam, lparam):
-        if message == WM_OPEN or message == WM_TRAY and lparam == WM_LBUTTONUP:
+        if message == WM_OPEN or message == WM_TRAY and lparam in (WM_LBUTTONUP, NIN_BALLOONUSERCLICK):
             self.open_window()
         elif message == WM_TRAY and lparam == WM_RBUTTONUP:
             self.show_menu()
@@ -131,6 +134,13 @@ class Icon:
     def status(self, text):
         self.data.szTip = f"{TITLE}\n{text}"[:127]
         self.notify(NIM_MODIFY)
+
+    def tell(self, title, text):
+        """Shows a notification, a click on it opens the window."""
+        self.data.szInfoTitle, self.data.szInfo, self.data.dwInfoFlags = title[:63], text[:255], INFO_FLAGS
+        self.data.uFlags |= NIF_INFO
+        self.notify(NIM_MODIFY)
+        self.data.uFlags &= ~NIF_INFO
 
     def remove(self):
         self.notify(NIM_DELETE)

@@ -18,6 +18,9 @@ OPTIONS = {
     "accounts": ("which accounts", "Which accounts should be rejected from every country? (vac = banned by VAC, "
                  "private = private profile, separate with commas)", ""),
     "min_level": ("steam level", "Reject accounts below this Steam level from every country (0 = any level)", "0"),
+    "decline_trades": ("trade offers", "Whose trade offers and trade invites should be declined? (nobody, strangers = "
+                       "people who are not your friends, everyone)", "nobody"),
+    "notify": ("notification", "Show a notification when someone is rejected? (yes/no)", "yes"),
 }
 ACCOUNTS = ("vac", "private")
 
@@ -51,6 +54,11 @@ def load():
     for name in ("block_after", "min_level"):
         values[name] = int(values[name]) if values[name].isdecimal() else 0
     values["online"] = values["online"].lower() == "yes"
+    values["notify"] = values["notify"].lower() != "no"
+    # Anything else must not decline a trade by accident.
+    if values["decline_trades"].lower() not in ("strangers", "everyone"):
+        values["decline_trades"] = "nobody"
+    values["decline_trades"] = values["decline_trades"].lower()
     reject_from = values["reject_from"].lower()
     values["reject_from"] = reject_from if reject_from in ("chosen", "others") else "everyone"
     return values

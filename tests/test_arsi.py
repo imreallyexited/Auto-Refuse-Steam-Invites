@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,8 @@ CHAT_MESSAGE = 1
 INVISIBLE, ONLINE = 7, 1
 KEYS = {"username": "username", "message": "message", "online": "online",
         "allowed": "never be rejected", "block": "block someone", "reject_from": "whose invites",
-        "countries": "countries or regions", "accounts": "which accounts", "min_level": "steam level"}
+        "countries": "countries or regions", "accounts": "which accounts", "min_level": "steam level",
+        "trades": "trade offers", "notify": "notification"}
 OLD_CONFIG = """// Put your Steam username here:
 username
 // Put your Steam password here:
@@ -470,7 +472,7 @@ class Config(ArsiTest):
     def test_everything_saved_is_read_back(self):
         values = {"username": "someone", "message": "//Şu an {name}, olmaz 👋", "allowed": ["%d Ali" % A, str(B)],
                   "block_after": 0, "online": True, "reject_from": "others", "countries": ["TR", "North America"],
-                  "accounts": ["vac", "private"], "min_level": 12}
+                  "accounts": ["vac", "private"], "min_level": 12, "decline_trades": "strangers", "notify": False}
         for start in ("shipped", "missing"):
             with self.subTest(start):
                 self.assertEqual({**self.save(**values), **values}, self.config("config.load()"))
@@ -482,6 +484,18 @@ class Config(ArsiTest):
             with self.subTest(value):
                 self.configure(reject_from=value)
                 self.assertEqual(self.config("config.load()")["reject_from"], expected)
+
+    def test_unknown_answer_never_declines_trades(self):
+        for value, expected in (("", "nobody"), ("yes", "nobody"), ("Strangers", "strangers"), ("everyone", "everyone")):
+            with self.subTest(value):
+                self.configure(trades=value)
+                self.assertEqual(self.config("config.load()")["decline_trades"], expected)
+
+    def test_notifications_are_on_unless_turned_off(self):
+        for value, expected in (("yes", True), ("", True), ("no", False), ("No", False)):
+            with self.subTest(value):
+                self.configure(notify=value)
+                self.assertEqual(self.config("config.load()")["notify"], expected)
 
     def test_saving_keeps_everything_else_in_the_file(self):
         (self.app / "config.txt").write_text(OLD_CONFIG, encoding="utf-8")
@@ -581,6 +595,10 @@ class Settings(ArsiTest):
                          ["chosen", "vac, private", "12", ""])
         self.change(vac=False, level=False)
         self.assertEqual((self.value("accounts"), self.value("min_level")), ("private", "0"))
+
+    def test_trades_and_notifications(self):
+        self.change(decline_trades="everyone", notify=False)
+        self.assertEqual((self.value("trades"), self.value("notify")), ("everyone", "no"))
 
     def test_nothing_can_be_ticked_while_everyone_is_rejected(self):
         self.change(vac=True, level=True)
@@ -847,6 +865,150 @@ class Accounts(ArsiTest):
         self.assertEqual(self.rejected(page_problems=["busy"] * 5, linger=2), {B})
 
 
+class Trades(ArsiTest):
+    friends = [[B, "Friend"]]
+    # Number, sender, state (2 = waiting) and whether it is our own offer
+    offers = [[1, A, 2, False], [2, B, 2, False], [3, C, 2, False], [4, A, 3, False], [5, A, 2, True], [6, A, 11, False]]
+
+    def setUp(self):
+        super().setUp()
+        self.set_message("")
+        self.configure(trades="strangers", allowed=str(C))
+
+    def trade(self, **options):
+        step = {"friends": self.friends, **options.pop("step", {})}
+        self.run_app(steps=[step], offers=self.offers, countries={A: "DE"}, until={"ok": 1}, **{"linger": 1, **options})
+        self.assertEqual(self.err, "")
+        return self.report["declined"]
+
+    def test_offers_are_left_alone_unless_asked(self):
+        for value in ("nobody", "", "yes"):
+            with self.subTest(value):
+                self.configure(trades=value)
+                self.assertEqual(self.trade(step={"trade_invites": [A, B]}), [])
+                self.assertEqual((self.report["offers_read"], self.report["access_tokens"], self.report["events"]), (0, 0, []))
+
+    def test_only_waiting_offers_of_strangers_are_declined(self):
+        self.assertEqual(self.trade(), [1])
+        self.assertIn("ACTION: Declined a trade offer from ", self.out)
+        fields = (self.app / "invites.log").read_text(encoding="utf-8").strip().split(" | ")
+        self.assertEqual(fields[1:4], ["declined", "https://steamcommunity.com/profiles/%d" % A, "DE"])
+
+    def test_offers_of_friends_are_declined_too_when_asked(self):
+        self.configure(trades="everyone")
+        self.assertEqual(sorted(self.trade()), [1, 2])
+
+    def test_new_offer_is_declined_when_steam_tells_about_it(self):
+        self.assertEqual(self.trade(step={"trade_news": 60}, offers_after=70), [1])
+        self.assertEqual((self.report["offers_read"], self.report["access_tokens"]), (2, 1))
+
+    def test_offers_are_also_read_from_time_to_time(self):
+        self.run_app(offers=self.offers, poll=True, speed=2000, offers_after=400, until={"ok": 1}, linger=1)
+        self.assertEqual(self.report["declined"], [1, 2])
+        self.assertGreater(self.report["offers_read"], 1)
+
+    def test_settings_are_used_right_away(self):
+        self.configure(trades="nobody")
+        self.assertEqual(self.trade(clicks=[{"item": "Settings"}], settings=[{"decline_trades": "strangers"}]), [1])
+
+    def test_friends_are_not_forgotten_when_the_connection_drops(self):
+        self.offers = [[2, B, 2, False]]
+        self.assertEqual(self.trade(offer_problems=["drop"], linger=1.5), [])
+        self.assertEqual(self.report["connections"], 2)
+
+    def test_trade_invites_of_strangers_are_declined(self):
+        self.offers = []
+        for value, people in (("strangers", [A]), ("everyone", [A, B])):
+            with self.subTest(value):
+                self.configure(trades=value)
+                self.trade(step={"trade_invites": [A, B, C]})
+                self.assertEqual(sorted(self.report["events"]), [["no trade", who, who % 1000] for who in people])
+
+    def test_people_accepted_for_the_message_are_still_strangers(self):
+        self.set_message("Hi")
+        self.offers = []
+        self.trade(step={"invites": [[A, "Stranger"]]}, trades_when_accepted=True)
+        self.assertIn(["no trade", A, A % 1000], self.report["events"])
+
+    def test_refused_decline_is_reported(self):
+        self.assertEqual(self.trade(decline_result=500), [])
+        self.assertIn("WARNING: Steam did not decline the trade offer from ", self.out)
+        self.assertFalse((self.app / "invites.log").exists())
+
+    def test_login_never_gets_into_the_output(self):
+        for problems, text in ((["offline"], "ConnectionError"), (["forbidden"], "HTTPError")):
+            with self.subTest(problems):
+                self.assertEqual(self.trade(offer_problems=problems, step={"trade_news": 60}), [1])
+                self.assertIn("WARNING: Could not check your trade offers (%s)." % text, self.out)
+                self.assertNotIn("access1", self.out)
+        self.assertEqual(self.report["access_tokens"], 2)
+
+    def test_no_access_to_the_offers(self):
+        self.assertEqual((self.trade(access_result="AccessDenied"), self.report["offers_read"]), ([], 0))
+        self.assertIn("WARNING: Steam did not let the program read your trade offers.", self.out)
+
+    def test_access_is_renewed_in_time(self):
+        self.trade(access_time=200, step={"trade_news": 60})
+        self.assertEqual((self.report["access_tokens"], self.report["offers_read"]), (2, 2))
+
+    def test_next_account_does_not_use_the_old_access(self):
+        self.run_app(clicks=[{"item": "Settings"}], settings=[{"press": "Log out"}], form=[SavedLogin.account], phone=5,
+                     until={"ok": 2}, linger=0.8)
+        self.assertEqual((self.report["offers_read"], self.report["access_tokens"]), (2, 2))
+
+    def test_declined_trades_do_not_count_as_invites(self):
+        self.configure(block="2", allowed="")
+        with open(self.app / "invites.log", "w", encoding="utf-8") as f:
+            for result in ("rejected", "declined"):
+                f.write("2026-01-02 03:04:05 | %s | https://steamcommunity.com/profiles/%d | - | x\n" % (result, A))
+        self.trade(step={"invites": [[A, "x"]]})
+        self.assertIn(["block", A], self.report["events"])
+
+    def test_there_is_no_code_that_accepts_a_trade(self):
+        text = "\n".join(path.read_text(encoding="utf-8") for path in PROGRAM.glob("*.py"))
+        self.assertNotRegex(text, r"(?i)/accept|accept_?(trade|offer)|AcceptTrade|SendTradeOffer|tradeoffer/new|mobileconf")
+        self.assertEqual(len(re.findall(r"requests\.post\(", text)), 1)
+        self.assertRegex(text, r"requests\.post\(DECLINE\.format\(")
+        self.assertRegex(text, r"\nNO = 1\n")
+
+
+class Notifications(ArsiTest):
+    def setUp(self):
+        super().setUp()
+        self.set_message("")
+
+    def told(self, *names, **options):
+        people = [[A + number, name] for number, name in enumerate(names)]
+        self.run_app(steps=[{"invites": people}], until={"ok": 1, "events": len(people)}, even=True,
+                     **{"linger": 1.5, **options})
+        return self.report["told"]
+
+    def test_one_invite(self):
+        self.assertEqual(self.told("Stranger"), [["1 invite rejected", "Stranger"]])
+
+    def test_many_invites_only_get_one_notification(self):
+        (title, names), = self.told("a", "b", "c", "d", "e", "f", "g", slow_pages=0.15)
+        self.assertEqual(title, "7 invites rejected")
+        self.assertRegex(names, r"^\w, \w, \w, \w, \w and 2 more$")
+
+    def test_invites_and_trades_together(self):
+        self.configure(trades="strangers", block="1")
+        (title, _), = self.told("Stranger", offers=[[1, B, 2, False]])
+        self.assertEqual(title, "1 invite rejected, 1 trade declined")
+
+    def test_can_be_turned_off(self):
+        self.configure(notify="no")
+        self.assertEqual(self.told("Stranger"), [])
+
+    def test_very_long_names_fit(self):
+        (_, names), = self.told(*["x" * 100] * 4)
+        self.assertEqual(len(names), 255)
+
+    def test_click_opens_the_window(self):
+        self.run_app("--background", exe=PYTHONW, clicks=[{"notification": True}], until={"ok": 1}, linger=1)
+        self.assertEqual(self.report["windows"], ["Auto-Refuse-Steam-Invites"])
+
+
 class Tray(ArsiTest):
     def test_icon_shows_the_status_and_goes_away(self):
         self.run_app(steps=[{"drop": 60}, {"kick": 60, "reason": "LogonSessionReplaced"}])
@@ -1073,7 +1235,7 @@ class MainWindow(ArsiTest):
         self.assertEqual(sorted(shown["rows"]), [["Ali, Veli", "Rejected"], ["Şüpheli 👋", "Rejected"]])
         self.assertEqual(sorted(shown["countries"]), ["", "Türkiye"])
         self.assertEqual((shown["status"], shown["totals"]), ("Connected as Test Account", "2 rejected, 0 blocked"))
-        self.assertEqual(shown["buttons"], {"Open profile": False, "Never reject": False, "Block": False})
+        self.assertEqual(shown["buttons"], {"Open profile": False, "Never reject": False, "Block": False, "Delete": False})
 
     def test_newest_invite_is_on_top(self):
         self.history.write_text("".join("%s | %s | https://steamcommunity.com/profiles/%d | %s\n" % line for line in (
@@ -1086,7 +1248,7 @@ class MainWindow(ArsiTest):
 
     def test_empty_history(self):
         shown, = self.use({"events": 0}, people=[{}])
-        self.assertEqual((shown["rows"], shown["totals"]), ([], ""))
+        self.assertEqual((shown["rows"], shown["totals"], shown["empty"]), ([], "0 rejected, 0 blocked", "Nobody has invited you yet."))
 
     def test_opens_the_profile(self):
         self.use({"select": "Şüpheli 👋", "press": "Open profile"})
@@ -1129,6 +1291,66 @@ class MainWindow(ArsiTest):
         self.assertEqual(self.report["problems"], ["Steam did not block Ali, Veli (AccessDenied)."])
         self.assertEqual((len(shown["rows"]), "Block" in shown["buttons"]), (2, True))
 
+    def write_history(self, *entries):
+        with open(self.history, "a", encoding="utf-8") as f:
+            for number, (result, who, country, name) in enumerate(entries):
+                f.write("2026-01-02 03:04:%02d | %s | https://steamcommunity.com/profiles/%d | %s | %s\n" % (
+                    number, result, who, country, name))
+
+    def test_search(self):
+        self.write_history(("rejected", A, "TR", "I\u015f\u0131k"), ("blocked", B, "DE", "istanbul"), ("declined", C, "-", "\u0130smet"))
+        searches = (("i\u015fik", ["I\u015f\u0131k"]), ("IST", ["istanbul"]), ("is", ["\u0130smet", "istanbul", "I\u015f\u0131k"]),
+                    ("turk", ["I\u015f\u0131k"]), ("blocked ger", ["istanbul"]), (str(C), ["\u0130smet"]), ("x", []))
+        *results, everything = self.use(*[{"events": 0, "after": 0.1, "search": text} for text, _ in (*searches, (" ", []))], people=[{}])
+        for (text, names), shown in zip(searches, results, strict=True):
+            with self.subTest(text):
+                self.assertEqual([name for name, _ in shown["rows"]], names)
+                self.assertEqual((shown["totals"], shown["empty"]), ("%d found" % len(names), "" if names else "Nothing found."))
+        self.assertEqual((len(everything["rows"]), everything["totals"]), (3, "1 rejected, 1 blocked, 1 trade declined"))
+
+    def test_search_stays_when_someone_new_comes(self):
+        first, second = self.use({"search": "ali"}, {"events": 3}, people=[{**self.people[0], "drop": 250}, {"invites": [[C, "New"]]}])
+        self.assertEqual((len(first["rows"]), first["rows"]), (1, second["rows"]))
+
+    def test_someone_blocked_stays_blocked_after_a_trade(self):
+        self.write_history(("blocked", B, "DE", "x"), ("declined", B, "DE", "x"))
+        shown, = self.use({"events": 0, "select": "x"}, people=[{}])
+        self.assertEqual((shown["totals"], "Unblock" in shown["buttons"]), ("0 rejected, 1 blocked, 1 trade declined", True))
+
+    def test_entries_can_be_deleted(self):
+        self.write_history(("rejected", A, "TR", "Old"), ("blocked", B, "DE", "Blocked"), ("rejected", C, "-", "Kept"), ("rejected", A, "TR", "Old"))
+        with open(self.history, "a", encoding="utf-8") as f:
+            f.write("my own note\n")
+        shown, = self.use({"events": 0, "select": ["Old", "Blocked"], "press": "Delete"}, people=[{}], answers=["Delete"])
+        self.assertEqual(self.report["questions"], ["Delete these 3 entries from the list? This cannot be undone. "
+                                                    "Blocked people stay blocked on Steam."])
+        self.assertEqual((shown["rows"], shown["selected"]), ([["Kept", "Rejected"]], ""))
+        self.assertEqual([line.split(" | ")[-1] for line in self.history.read_text(encoding="utf-8").splitlines()], ["Kept", "my own note"])
+
+    def test_nothing_is_deleted_without_a_yes(self):
+        self.write_history(("rejected", A, "TR", "Old"))
+        before = self.history.read_bytes()
+        shown, = self.use({"events": 0, "select": "Old", "press": "Delete"}, people=[{}], answers=["Cancel"])
+        self.assertEqual(self.report["questions"], ["Delete this entry from the list? This cannot be undone."])
+        self.assertEqual((self.history.read_bytes(), len(shown["rows"])), (before, 1))
+
+    def test_deleting_does_not_lose_new_invites(self):
+        code = """if True:
+            import history, threading
+            for number in range(300): history.add("rejected", 76561198000000002, "", "old")
+            old = history.read()
+            adder = threading.Thread(target=lambda: [history.add("rejected", 76561198000000003, "", "new") for _ in range(300)])
+            adder.start()
+            for number in range(20): history.delete(old)
+            adder.join()
+            print(len(history.read()), len(set(history.read()) & set(old)))"""
+        result = subprocess.run([str(PYTHON), "-B", "-c", code], cwd=self.app, capture_output=True, encoding="utf-8")
+        self.assertEqual((result.stdout.split(), result.stderr), (["300", "0"], ""))
+
+    def test_several_people_can_only_be_deleted(self):
+        shown, = self.use({"select": ["Ali, Veli", "\u015e\u00fcpheli \U0001f44b"]})
+        self.assertEqual(shown["buttons"], {"Open profile": False, "Never reject": False, "Block": False, "Delete": True})
+
     def test_open_settings_do_not_undo_the_buttons(self):
         self.use({"press": "Settings"}, {"select": "Ali, Veli", "press": "Never reject"}, {"press": "Settings"},
                  settings=[{"message": "New", "press": None}, {"press": "Save"}])
@@ -1141,7 +1363,7 @@ class MainWindow(ArsiTest):
 
     def test_nobody_can_be_blocked_without_a_connection(self):
         shown, = self.use({"select": "Ali, Veli"}, people=[{**self.people[0], "drop": 60, "offline": 1e6}])
-        self.assertEqual(shown["buttons"], {"Open profile": True, "Never reject": True, "Block": False})
+        self.assertEqual(shown["buttons"], {"Open profile": True, "Never reject": True, "Block": False, "Delete": True})
         self.assertEqual(shown["status"], "Could not reach Steam, trying again...")
 
     def test_selection_stays_when_someone_new_comes(self):

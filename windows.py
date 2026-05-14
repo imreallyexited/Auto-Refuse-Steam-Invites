@@ -4,7 +4,8 @@ import re
 import threading
 import time
 import tkinter
-from tkinter import messagebox, ttk
+import unicodedata
+from tkinter import ttk
 from types import SimpleNamespace
 
 import gevent
@@ -19,6 +20,7 @@ from skin import px
 requests = queue.SimpleQueue()
 root = login = main_window = settings = None
 status = SimpleNamespace(text="Connecting...", connected=False, account="")
+RESULTS = {"rejected": "Rejected", "blocked": "Blocked", "unblocked": "Unblocked", "declined": "Trade declined"}
 
 def run(function, *args):
     """Tk only allows one thread, everything about the windows has to go through here."""
@@ -73,13 +75,16 @@ class Window:
         self.body.pack(fill="both", expand=True, padx=px(16), pady=px(14))
         self.placed = False
 
-    def show(self):
+    def show(self, over=None):
         if not self.placed:
             self.placed = True
             skin.title_bar(self.top)
             width, height = self.top.winfo_reqwidth(), self.top.winfo_reqheight()
             left = (self.top.winfo_screenwidth() - width) // 2
             above = (self.top.winfo_screenheight() - height) // 3
+            if over:
+                left = over.winfo_rootx() + (over.winfo_width() - width) // 2
+                above = over.winfo_rooty() + (over.winfo_height() - height) // 3
             # Without a size the scrollbar would make the main window wider.
             size = f"{width}x{height}" if self.top.resizable()[0] else ""
             self.top.geometry(f"{size}+{left}+{above}")
@@ -175,6 +180,23 @@ class Login(Window):
     def refuse_code(self, problem):
         self.change(lambda: self.turn_to(self.guard, self.code, problem=problem))
 
+class Question(Window):
+    """A short text over the main window, with a second button when there is something to decide."""
+
+    def __init__(self, text, button=None, action=None):
+        super().__init__()
+        ttk.Label(self.body, text=text, wraplength=px(330)).pack(anchor="w", pady=(0, px(14)))
+        first = ttk.Button(self.body, text="Cancel" if action else "OK", command=self.close)
+        first.pack(side="right")
+        if action:
+            ttk.Button(self.body, text=button, command=lambda: (self.close(), action())).pack(side="right", padx=px(6))
+        over = main_window.top if main_window and main_window.seen is not None else None
+        if over:
+            self.top.transient(over)
+        self.show(over)
+        self.top.grab_set()
+        first.focus()
+
 class Main(Window):
     def __init__(self):
         super().__init__()
@@ -186,30 +208,40 @@ class Main(Window):
         line.pack(fill="x", pady=(0, px(8)))
         self.status = ttk.Label(line)
         self.status.pack(side="left")
-        self.totals = ttk.Label(line)
-        self.totals.pack(side="right")
+        self.search = ttk.Entry(line, width=22)
+        self.search.pack(side="right")
+        self.search.bind("<KeyRelease>", self.search_changed)
+        self.search.bind("<Escape>", lambda event: self.search.delete(0, "end"))
+        self.top.bind("<Control-f>", lambda event: self.search.focus())
+        ttk.Label(line, text="Search").pack(side="right", padx=px(6))
 
+        self.totals = ttk.Label(self.body, style="Note.TLabel")
+        self.totals.pack(side="bottom", anchor="w", pady=(px(10), 0))
         line = ttk.Frame(self.body)
         line.pack(side="bottom", fill="x", pady=(px(12), 0))
         self.actions = [ttk.Button(line, width=12, command=command)
-                        for command in (self.open_profile, self.allow, self.block)]
+                        for command in (self.open_profile, self.allow, self.block, self.delete)]
         for button in self.actions:
             button.pack(side="left", padx=(0, px(6)))
         ttk.Button(line, text="Settings", command=open_settings).pack(side="right")
 
-        columns = ("name", "Name", 210), ("country", "Country", 130), ("time", "Invited", 100), ("result", "Result", 90)
+        columns = ("name", "Name", 230), ("country", "Country", 140), ("time", "Invited", 100), ("result", "Result", 110)
         frame, self.list = scrolled(self.body, ttk.Treeview, columns=[column for column, _, _ in columns],
-                                    show="headings", selectmode="browse", height=12)
+                                    show="headings", selectmode="extended", height=12)
         frame.pack(fill="both", expand=True)
+        # The Tab key goes on to the buttons from the list.
+        line.lift()
         for column, text, width in columns:
             self.list.heading(column, text=text, anchor="w")
             self.list.column(column, width=px(width), minwidth=px(60), stretch=column == "name")
-        self.empty = ttk.Label(self.list, text="Nobody has invited you yet.", background=skin.MOSS)
+        self.empty = ttk.Label(self.list, background=skin.MOSS)
         self.menu = tkinter.Menu(self.top, tearoff=False, **skin.MENU)
 
         self.list.bind("<<TreeviewSelect>>", lambda event: self.update_actions())
         self.list.bind("<Double-1>", lambda event: self.list.identify_row(event.y) and self.open_profile())
         self.list.bind("<Return>", lambda event: self.open_profile())
+        self.list.bind("<Delete>", lambda event: self.delete())
+        self.list.bind("<Control-a>", lambda event: self.list.selection_set(self.list.get_children()))
         self.list.bind("<Button-3>", self.show_menu)
         self.top.update_idletasks()
         self.top.minsize(self.top.winfo_reqwidth(), px(240))
@@ -235,28 +267,45 @@ class Main(Window):
             now = 0, 0
         if now != self.seen:
             self.seen = now
-            self.fill(history.read())
+            self.entries = history.read()
+            self.blocked = history.blocked(self.entries)
+            self.fill()
         self.show_status()
 
-    def fill(self, entries):
+    def search_changed(self, event=None):
+        if self.search.get() != self.searched:
+            self.fill()
+
+    def fill(self):
+        """Shows the newest entries that fit the search."""
         selected, top = self.list.selection(), self.list.yview()[0]
-        self.entries = entries
+        self.searched = self.search.get()
+        words = simplify(self.searched).split()
+        found = []
+        for number, (when, result, who, country, name) in enumerate(self.entries):
+            values = name, countries.NAMES.get(country, country), short_time(when), RESULTS.get(result, result)
+            text = simplify(" ".join((*values, str(who))))
+            if all(word in text for word in words):
+                found.append((number, values))
+
         self.list.delete(*self.list.get_children())
-        first = max(0, len(entries) - 1000)
-        for number, (when, result, _, country, name) in enumerate(entries[first:], first):
-            # The numbers never change, new invites are added to the end of the file.
-            self.list.insert("", 0, iid=number, values=(name, countries.NAMES.get(country, country), short_time(when),
-                                                        result.capitalize()))
+        for number, values in found[-1000:]:
+            # The numbers do not change when new invites are added to the end of the file.
+            self.list.insert("", 0, iid=number, values=values)
         selected = [number for number in selected if self.list.exists(number)]
         self.list.selection_set(selected)
         # The arrow keys start from here.
         self.list.focus((selected or self.list.get_children() or ("",))[0])
         self.list.yview_moveto(top)
 
-        self.blocked = history.blocked(entries)
-        rejected = sum(result == "rejected" for _, result, _, _, _ in entries)
-        self.totals.configure(text=f"{rejected} rejected, {len(self.blocked)} blocked" if entries else "")
-        if entries:
+        results = [result for _, result, _, _, _ in self.entries]
+        totals = f"{results.count('rejected')} rejected, {len(self.blocked)} blocked"
+        trades = results.count("declined")
+        if trades:
+            totals += f", {trades} trade{'s' if trades > 1 else ''} declined"
+        self.totals.configure(text=f"{len(found)} found" if words else totals)
+        self.empty.configure(text="Nothing found." if self.entries else "Nobody has invited you yet.")
+        if found:
             self.empty.place_forget()
         else:
             self.empty.place(x=px(5) + skin.edge, y=px(26))
@@ -266,23 +315,25 @@ class Main(Window):
         self.update_actions()
 
     def person(self):
-        """Returns the SteamID64, country and name in the selected line."""
+        """Returns the SteamID64, country and name in the selected line, nobody if there are several."""
         selected = self.list.selection()
-        return self.entries[int(selected[0])][2:] if selected else (None, "", "")
+        return self.entries[int(selected[0])][2:] if len(selected) == 1 else (None, "", "")
 
     def update_actions(self):
         who, _, _ = self.person()
         self.allowed = who and who in map(config.steam_id, config.load()["allowed"])
         texts = ("Open profile", "Reject again" if self.allowed else "Never reject",
-                 "Unblock" if who in self.blocked else "Block")
-        for button, text, possible in zip(self.actions, texts, (who, who, who and status.connected)):
+                 "Unblock" if who in self.blocked else "Block", "Delete")
+        for button, text, possible in zip(self.actions, texts, (who, who, who and status.connected,
+                                                                self.list.selection())):
             button.configure(text=text)
             button.state(["!disabled" if possible else "disabled"])
 
     def show_menu(self, event):
         line = self.list.identify_row(event.y)
         if line:
-            self.list.selection_set(line)
+            if line not in self.list.selection():
+                self.list.selection_set(line)
             self.update_actions()
             self.menu.delete(0, "end")
             for button in self.actions:
@@ -311,6 +362,22 @@ class Main(Window):
         who, country, name = self.person()
         program.set_blocked(who, country, name, who not in self.blocked)
 
+    def delete(self):
+        entries = [self.entries[int(number)] for number in self.list.selection()]
+        if entries:
+            text = "Delete this entry" if len(entries) == 1 else f"Delete these {len(entries)} entries"
+            text += " from the list? This cannot be undone."
+            if any(who in self.blocked for _, _, who, _, _ in entries):
+                text += " Blocked people stay blocked on Steam."
+            Question(text, "Delete", lambda: self.really_delete(entries))
+
+    def really_delete(self, entries):
+        try:
+            history.delete(entries)
+        except OSError as e:
+            show_problem(f"Could not write invites.log: {e.strerror}")
+        self.list.selection_set([])
+
 class Settings(Window):
     def __init__(self):
         super().__init__("Settings")
@@ -318,7 +385,8 @@ class Settings(Window):
         self.note = dict(style="Note.TLabel", wraplength=px(430))
         self.tabs = ttk.Notebook(self.body)
         self.tabs.pack(fill="both", expand=True)
-        for title, build in (("General", self.build_general), ("Who to reject", self.build_rejections)):
+        for title, build in (("General", self.build_general), ("Who to reject", self.build_rejections),
+                             ("Trades", self.build_trades)):
             page = ttk.Frame(self.tabs, padding=px(14))
             self.tabs.add(page, text=title)
             build(page)
@@ -353,6 +421,8 @@ class Settings(Window):
         self.switch_limit()
         self.check(page, "Show me as online while the program is running", "online",
                    self.values["online"]).pack(anchor="w")
+        self.check(page, "Show a notification when someone is rejected", "notify",
+                   self.values["notify"]).pack(anchor="w", pady=(px(2), 0))
         self.autostart = tray.starts_with_windows()
         self.check(page, "Start with Windows", "autostart", self.autostart).pack(anchor="w", pady=(px(2), px(14)))
 
@@ -404,6 +474,15 @@ class Settings(Window):
                               "people who do not show theirs on Steam are rejected too.", **self.note)
         self.hint.pack(anchor="w")
         self.show_rejections()
+
+    def build_trades(self, page):
+        root.setvar("decline_trades", self.values["decline_trades"])
+        ttk.Label(page, text="Decline trade offers and trade invites from").pack(anchor="w", pady=(0, px(2)))
+        for value, text in (("nobody", "Nobody"), ("strangers", "People who are not my friends"),
+                            ("everyone", "Everyone")):
+            ttk.Radiobutton(page, text=text, value=value, variable="decline_trades").pack(anchor="w")
+        ttk.Label(page, text="The program can only decline trades, it never accepts one. People you never reject are "
+                  "left alone here too.", **self.note).pack(anchor="w", pady=(px(8), 0))
 
     def show_rejections(self):
         possible = root.getvar("reject_from") != "everyone"
@@ -479,6 +558,7 @@ class Settings(Window):
             return
 
         new = dict(message=self.message.get().strip(), allowed=people, online=self.checked("online"),
+                   notify=self.checked("notify"), decline_trades=root.getvar("decline_trades"),
                    block_after=int(self.limit.get() or 0) if self.checked("block") else 0,
                    reject_from=reject_from, countries=countries.shorten(self.chosen), accounts=accounts,
                    min_level=min_level)
@@ -496,6 +576,11 @@ class Settings(Window):
     def log_out(self):
         self.close()
         program.log_out()
+
+def simplify(text):
+    """Lets a search find names without typing their accents, the Turkish i without a dot counts as i."""
+    text = unicodedata.normalize("NFKD", text.replace("\u0131", "i"))
+    return "".join(char for char in text if not unicodedata.combining(char)).casefold()
 
 def short_time(text):
     try:
@@ -525,4 +610,4 @@ def show_status(text, connected, account):
         main_window.show_status()
 
 def show_problem(text):
-    messagebox.showerror(tray.TITLE, text, parent=main_window.top if main_window else None)
+    Question(text)

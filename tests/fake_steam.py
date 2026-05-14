@@ -8,6 +8,7 @@ import atexit
 import ctypes
 import json
 import os
+import re
 import runpy
 import signal
 import struct
@@ -50,13 +51,16 @@ speed = 10 / patience if scenario.get("even") else scenario.get("speed", 100)
 start, tick = time.time(), time.monotonic()
 
 report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
-                              "icon", "menus", "opened", "form", "settings", "windows", "main", "problems")}
-report.update(connections=0, lookups=0, pongs=0, pages=[], xml=[])
+                              "icon", "menus", "opened", "form", "settings", "windows", "main", "problems",
+                              "pages", "xml", "declined", "told", "questions")}
+report.update(connections=0, lookups=0, pongs=0, offers_read=0, access_tokens=0)
 
 names = {OWN_ID: "Test Account"}
 relations = {}
 strangers = set()
 tokens = set()
+web_token = ""
+connections = []
 session = {}
 registry = {}
 window = {}
@@ -180,7 +184,47 @@ def web_api(interface, method, version=1, params=None, caller=None, **kwargs):
     return {"response": {"serverlist": [{"endpoint": "127.0.0.1:%d" % server.server_port}]}}
 
 
-def profile_page(url, params, timeout):
+def website(url, params, timeout):
+    return trade_offers(params) if url == trades.OFFERS else profile_page(url, params)
+
+
+def trade_offers(params):
+    global offline_until
+    assert params["access_token"] == web_token, params
+    assert (params["get_received_offers"], params["active_only"], params["time_historical_cutoff"]) == (1, 1, 0xFFFFFFFF)
+    report["offers_read"] += 1
+    problem = scenario["offer_problems"].pop(0) if scenario.get("offer_problems") else None
+    if problem == "offline":
+        raise requests.ConnectionError("no network for " + params["access_token"])
+    if problem == "drop":
+        # The answer is still on its way when the connection to Steam is lost.
+        offline_until = now() + 0.5 * patience * speed
+        connections[-1].close()
+        real_sleep(0.2 * patience)
+    if problem == "forbidden":
+        answer = requests.Response()
+        answer.status_code, answer.url = 403, params["access_token"]
+        return answer
+    offers = [{"tradeofferid": str(number), "accountid_other": who - 76561197960265728, "trade_offer_state": state,
+               "is_our_offer": ours} for number, who, state, ours in scenario.get("offers", [])
+              if number not in report["declined"] and now() - start >= scenario.get("offers_after", 0)]
+    reply = {"trade_offers_received": offers, "next_cursor": 0} if offers else {"next_cursor": 0}
+    return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"response": reply})
+
+
+def answer_trade_offer(url, data, cookies, timeout, allow_redirects):
+    """The only thing the program may ever do with a trade offer is to decline it."""
+    number = re.fullmatch(r"https://steamcommunity\.com/tradeoffer/(\d+)/decline", url)
+    login = "%d%%7C%%7C%s" % (OWN_ID, web_token)
+    if not number or allow_redirects or data != {"sessionid": cookies["sessionid"]} or cookies["steamLoginSecure"] != login:
+        report["errors"].append("wrong answer to a trade offer: %s" % url)
+        return SimpleNamespace(status_code=500)
+    if scenario.get("decline_result", 200) == 200:
+        report["declined"].append(int(number[1]))
+    return SimpleNamespace(status_code=scenario.get("decline_result", 200))
+
+
+def profile_page(url, params):
     """The parts of a profile on steamcommunity.com that matter, with a name that tries to fake them."""
     steam_id = int(url.removeprefix("https://steamcommunity.com/profiles/").strip("/"))
     report["xml" if params else "pages"].append(steam_id)
@@ -298,6 +342,7 @@ def cut(connection, moment):
 
 
 def service_reply(connection, request, result):
+    global web_token
     name = request.header.target_job_name
     msg = MsgProto(EMsg.ServiceMethodResponse)
     msg.header.jobid_target, msg.header.target_job_name = request.header.jobid_source, name
@@ -305,15 +350,29 @@ def service_reply(connection, request, result):
     msg.body = get_um(name, response=True)()
     if name == "Player.IgnoreFriend#1":
         msg.body.friend_relationship = 5
+    if name == "Authentication.GenerateAccessTokenForApp#1" and result == "OK":
+        claims = json.dumps({"exp": now() + scenario.get("access_time", 86400)}).encode()
+        web_token = "access%d.%s.x" % (report["access_tokens"], urlsafe_b64encode(claims).decode().rstrip("="))
+        msg.body.access_token = web_token
     connection.send(msg)
 
 
-def send_other_invites(connection, friend):
+def trade_invite(steam_id):
     trade = MsgProto(EMsg.EconTrading_InitiateTradeProposed)
     trade.body = get_cmsg(EMsg.EconTrading_InitiateTradeRequest)()
-    trade.body.trade_request_id, trade.body.other_steamid = 1, friend
-    offers = MsgProto(EMsg.ClientUserNotifications)
-    offers.body.notifications.add(user_notification_type=1, count=3)
+    trade.body.trade_request_id, trade.body.other_steamid = steam_id % 1000, steam_id
+    return trade
+
+
+def trade_notification(count):
+    msg = MsgProto(EMsg.ClientUserNotifications)
+    msg.body.notifications.add(user_notification_type=1, count=count)
+    return msg
+
+
+def send_other_invites(connection, friend):
+    trade = trade_invite(friend)
+    offers = trade_notification(3)
     chat = MsgProto(EMsg.ClientChatInvite)
     chat.body.steam_id_invited, chat.body.steam_id_patron = OWN_ID, friend
     game = MsgProto(EMsg.ClientFriendMsgIncoming)
@@ -337,6 +396,11 @@ def after_login(connection, step):
             change_relation(connection, steam_id, FRIEND)
         if "other_invites" in step:
             send_other_invites(connection, step["other_invites"])
+        for steam_id in step.get("trade_invites", []):
+            connection.send(trade_invite(steam_id))
+        if "trade_news" in step:
+            real_sleep(step["trade_news"] / speed)
+            connection.send(trade_notification(1))
         if "kick" in step:
             real_sleep(step["kick"] / speed)
             msg = MsgProto(EMsg.ClientLoggedOff)
@@ -406,6 +470,8 @@ def answer_add(connection, steam_id, result, job):
         connection.send(msg)
         if result == EResult.OK:
             change_relation(connection, steam_id, relation)
+        if scenario.get("trades_when_accepted"):
+            connection.send(trade_invite(steam_id))
     except OSError:
         pass
 
@@ -437,10 +503,20 @@ def answer(connection, step, msg):
         if not cut(connection, "remove"):
             change_relation(connection, msg.body.friendid, 0)
 
+    elif msg.msg == EMsg.EconTrading_InitiateTradeResponse:
+        # A forgotten answer would be 0, which means yes.
+        assert msg.body.HasField("response") and msg.body.response == 1, "the program accepted a trade"
+        report["events"].append(["no trade", msg.body.other_steamid, msg.body.trade_request_id])
+
     elif msg.msg == EMsg.ServiceMethodCallFromClient:
         name = msg.header.target_job_name
         body = get_um(name)()
         body.ParseFromString(msg.payload)
+        if name == "Authentication.GenerateAccessTokenForApp#1":
+            assert body.refresh_token in tokens and body.steamid == OWN_ID, body
+            report["access_tokens"] += 1
+            service_reply(connection, msg, scenario.get("access_result", "OK"))
+            return
         if name == "Player.IgnoreFriend#1":
             report["events"].append(["unblock" if body.unignore else "block", body.steamid])
             service_reply(connection, msg, scenario.get("block_result", "OK"))
@@ -459,6 +535,7 @@ def serve(sock, address):
     step = steps[min(report["connections"], len(steps) - 1)]
     report["connections"] += 1
     connection = Connection(sock)
+    connections.append(connection)
     try:
         while step.get("no_handshake"):
             connection.read(1)
@@ -513,10 +590,11 @@ def use_settings(window, changes):
     if "people" in changes:
         window.people.delete("1.0", "end")
         window.people.insert("1.0", changes["people"])
-    if "reject_from" in changes:
-        next(widget for widget in descendants(window.top) if widget.winfo_class() == "TRadiobutton"
-             and str(widget.cget("value")) == changes["reject_from"]).invoke()
-    for name in ("block", "online", "autostart", "vac", "private", "level"):
+    for name in ("reject_from", "decline_trades"):
+        if name in changes:
+            next(widget for widget in descendants(window.top) if widget.winfo_class() == "TRadiobutton" and (
+                 str(widget.cget("variable")), str(widget.cget("value"))) == (name, changes[name])).invoke()
+    for name in ("block", "online", "autostart", "notify", "vac", "private", "level"):
         if name in changes and changes[name] != window.checked(name):
             next(widget for widget in descendants(window.top) if widget.winfo_class() == "TCheckbutton"
                  and str(widget.cget("variable")) == name).invoke()
@@ -546,9 +624,18 @@ def descendants(widget):
         yield from descendants(child)
 
 
-def fake_show(window):
+def fake_show(window, over=None):
     report["windows"].append(window.top.title())
-    real_show(window)
+    real_show(window, over)
+
+
+def fake_question(window, text, button=None, action=None):
+    """Writes down problems, real questions get the next answer of the scenario."""
+    real_question(window, text, button, action)
+    report["questions" if action else "problems"].append(text)
+    buttons = {widget.cget("text"): widget for widget in descendants(window.top) if widget.winfo_class() == "TButton"}
+    answer = buttons[scenario["answers"].pop(0) if action else "OK"]
+    windows.root.after(10, answer.invoke)
 
 
 def use_main_window():
@@ -565,9 +652,14 @@ def use_main_window():
 
 
 def press(window, step):
+    if "search" in step:
+        fill(window.search, step["search"])
+        window.search_changed()
     if "select" in step:
-        lines = {window.list.set(line, "name"): line for line in window.list.get_children()}
-        window.list.selection_set(lines[step["select"]])
+        one = isinstance(step["select"], str)
+        lines = [line for line in window.list.get_children()
+                 if window.list.set(line, "name") in ([step["select"]] if one else step["select"])]
+        window.list.selection_set(lines[:1] if one else lines)
         window.update_actions()
     if "press" in step:
         next(widget for widget in descendants(window.top) if widget.winfo_class() == "TButton"
@@ -582,13 +674,17 @@ def note_main_window(window):
         "times": [window.list.set(line, "time") for line in window.list.get_children()],
         "countries": [window.list.set(line, "country") for line in window.list.get_children()],
         "selected": window.person()[2], "status": window.status.cget("text"), "totals": window.totals.cget("text"),
+        "empty": window.empty.cget("text") if window.empty.winfo_manager() else "",
         "buttons": {button.cget("text"): not button.instate(["disabled"]) for button in window.actions}})
 
 
 # Tray icon, nothing appears on the screen
 def fake_notify(operation, data):
     data = data._obj
-    report["icon"].append([("add", "modify", "delete")[operation], data.szTip])
+    if data.uFlags & 16:
+        report["told"].append([data.szInfoTitle, data.szInfo])
+    else:
+        report["icon"].append([("add", "modify", "delete")[operation], data.szTip])
     window.update(handle=data.hWnd, message=data.uCallbackMessage)
     return 1
 
@@ -625,8 +721,8 @@ def click():
         real_sleep(step.get("after", 0.2 * patience))
         if "broadcast" in step:
             post_message(ctypes.windll.user32.RegisterWindowMessageW(step["broadcast"]))
-        elif step.get("left"):
-            post_message(window["message"], lparam=0x202)
+        elif step.get("left") or step.get("notification"):
+            post_message(window["message"], lparam=0x202 if step.get("left") else 0x405)
         else:
             clicks.append(step["item"])
             post_message(window["message"], lparam=0x205)
@@ -667,9 +763,9 @@ def fake_exit(code):
 
 gevent.sleep, EventEmitter.wait_event, time.time = fast_sleep, fast_wait, now
 webapi.get = webapi.post = web_api
-requests.get = profile_page
+requests.get, requests.post = website, answer_trade_offer
 os._exit, os.startfile = fake_exit, lambda path: report["opened"].append(os.path.basename(path))
-tkinter.Wm.deiconify = lambda window: None
+tkinter.Wm.deiconify = tkinter.Misc.grab_set = lambda window: None
 ctypes.windll.user32.MessageBoxW = lambda window, text, *args: report["problems"].append(text)
 if scenario.get("without_message_module"):
     sys.modules["steam.protobufs.steammessages_friendmessages_pb2"] = None
@@ -678,13 +774,15 @@ sys.path.insert(0, FOLDER)
 import skin
 import steam_login
 import steam_socket
+import trades
 import tray
 import windows
 
 steam_socket.URL, steam_socket.TIMEOUT = "ws://{}:{}/cmsocket/", patience
 real_turn_to, real_open_settings, real_show = windows.Login.turn_to, windows.open_settings, windows.Window.show
 windows.Login.turn_to, windows.open_settings, windows.Window.show = fake_turn_to, fake_open_settings, fake_show
-windows.messagebox.showerror = lambda title, text, **options: report["problems"].append(text)
+real_question, windows.Question.__init__ = windows.Question.__init__, fake_question
+trades.PAUSE = trades.PAUSE / speed if "poll" in scenario else 1e6
 tray.winreg = FakeRegistry()
 tray.shell32.Shell_NotifyIconW = (lambda *args: 0) if scenario.get("no_tray") else fake_notify
 tray.user32.TrackPopupMenu = fake_popup

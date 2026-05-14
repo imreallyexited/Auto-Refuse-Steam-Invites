@@ -39,6 +39,7 @@ if BACKGROUND or sys.stdout is None:
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 
 # Patching gevent and socket for Steam client
+import gevent.event
 import gevent.monkey
 import gevent.pool
 gevent.monkey.patch_socket()
@@ -61,6 +62,7 @@ import history
 import profiles
 import steam_login
 import steam_socket
+import trades
 import windows
 
 # Steam is busy, the account itself is fine.
@@ -69,6 +71,7 @@ TEMPORARY_ERRORS = (EResult.Fail, EResult.NoConnection, EResult.Busy, EResult.Ti
 # The saved login was cancelled or the password was changed.
 LOGIN_ERRORS = (EResult.InvalidPassword, EResult.AccessDenied, EResult.Expired, EResult.Revoked)
 MB_ICONERROR, MB_SETFOREGROUND = 0x10, 0x10000
+TRADE_OFFERS = 1
 
 # --- HELPER FUNCTIONS: END THE PROGRAM ---
 def fail(problem):
@@ -96,6 +99,8 @@ loop = gevent.get_hub().loop
 last_replaced = 0
 temporary_friends = set()
 rejections = gevent.pool.Group()
+trade_news = gevent.event.Event()
+news = []
 client = SteamClient()
 client.connection = steam_socket.WebSocketConnection()
 client.auto_discovery = False
@@ -117,6 +122,7 @@ def apply_settings():
     client.persona_state = EPersonaState.Online if settings["online"] else EPersonaState.Invisible
     if client.logged_on:
         client.change_status(persona_state=client.persona_state)
+    trade_news.set()
 
 def show_status(text, connected=False):
     icon.status(text)
@@ -147,6 +153,7 @@ def log_out():
     # The next account may be friends with them.
     rejections.kill()
     temporary_friends.clear()
+    trades.log_out()
     steam_login.forget()
     token = None
     client.emit("log_out")
@@ -274,6 +281,25 @@ def find_reasons(profile):
         unwanted = profile.country in chosen_countries or chosen_countries and not country
     return reasons + [country or "no country"] if unwanted else reasons
 
+def remember(result, steam_id, country, name):
+    history.add(result, steam_id, country, name)
+    if settings["notify"]:
+        news.append((result, name))
+        if len(news) == 1:
+            gevent.spawn(tell)
+
+def tell():
+    # Many invites in a row only get one notification.
+    seen = 0
+    while seen < len(news):
+        seen = len(news)
+        client.sleep(3)
+    names, declined = [name for _, name in news], [result for result, _ in news].count("declined")
+    counts = (len(news) - declined, "invite", "rejected"), (declined, "trade", "declined")
+    news.clear()
+    title = ", ".join(f"{count} {thing}{'s' if count > 1 else ''} {done}" for count, thing, done in counts if count)
+    icon.tell(title, ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else ""))
+
 @client.friends.on("friend_invite")
 def handle_invite(user):
     rejections.spawn(reject_invite, user)
@@ -319,7 +345,53 @@ def reject_invite(user):
             result = "blocked"
         else:
             print(f"WARNING: Steam did not block {user_id} ({answer.name})")
-    history.add(result, user.steam_id, profile.country, user_id)
+    remember(result, user.steam_id, profile.country, user_id)
+
+def may_decline(steam_id):
+    # Friends are unknown until their list arrives.
+    if not client.friends.ready or steam_id in allowed:
+        return False
+    friend = steam_id in client.friends and client.friends[steam_id].relationship == EFriendRelationship.Friend
+    return (settings["decline_trades"] == "everyone" or
+            settings["decline_trades"] == "strangers" and (not friend or steam_id in temporary_friends))
+
+def watch_trades():
+    while True:
+        trade_news.wait(trades.PAUSE)
+        trade_news.clear()
+        if settings["decline_trades"] == "nobody" or not client.friends.ready:
+            continue
+        try:
+            own_steam_id = client.steam_id
+            if not trades.log_in(client, token):
+                print("WARNING: Steam did not let the program read your trade offers.")
+                continue
+            for offer, steam_id in trades.read_offers():
+                if may_decline(steam_id):
+                    declined = trades.decline_offer(offer, own_steam_id)
+                    name = client.get_user(steam_id).name or str(steam_id)
+                    if declined:
+                        print(f"\nACTION: Declined a trade offer from {name}")
+                        remember("declined", steam_id, profiles.load(steam_id).country, name)
+                    else:
+                        print(f"\nWARNING: Steam did not decline the trade offer from {name}")
+        except Exception as e:
+            # The text of the error can contain the login.
+            print(f"WARNING: Could not check your trade offers ({type(e).__name__}).")
+
+@client.on(EMsg.ClientUserNotifications)
+def handle_notifications(msg):
+    if any(item.user_notification_type == TRADE_OFFERS and item.count for item in msg.body.notifications):
+        trade_news.set()
+
+@client.on(EMsg.EconTrading_InitiateTradeProposed)
+def handle_trade_invite(msg):
+    invite = trades.read_invite(msg)
+    if may_decline(invite.other_steamid):
+        trades.decline_invite(client, invite)
+        name = invite.other_name or client.get_user(invite.other_steamid).name or str(invite.other_steamid)
+        print(f"\nACTION: Declined a trade invite from {name}")
+        remember("declined", invite.other_steamid, profiles.load(invite.other_steamid).country, name)
 
 @client.friends.on("friend_removed")
 def forget_temporary_friend(user):
@@ -333,7 +405,9 @@ def remove_temporary_friends():
             temporary_friends.discard(steam_id)
         elif client.friends[steam_id].relationship != EFriendRelationship.RequestRecipient:
             client.friends.remove(steam_id)
+    trade_news.set()
 
+gevent.spawn(watch_trades)
 try:
     logged_in_before = False
     refusals = 0

@@ -16,3 +16,7 @@ everyone
 
 // Reject accounts below this Steam level from every country (0 = any level)
 0
+// Whose trade offers and trade invites should be declined? (nobody, strangers = people who are not your friends, everyone)
+nobody
+// Show a notification when someone is rejected? (yes/no)
+yes

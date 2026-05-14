@@ -29,13 +29,15 @@ This tool operates as a standalone executable and requires no installation. It i
     * *Note: Steam does not deliver messages to non-friends, so the invite is accepted for a moment and the person is removed right after. Leave the message empty to reject invites without accepting them.*
     * You can choose after how many invites someone is blocked.
     * The program does not show you as online while it is running, unless you want it to.
+    * You get a notification when someone is rejected, unless you turn it off.
     * Invites from the people in the list are never rejected and left for you to answer.
     * In the **Who to reject** tab you can reject only some countries or regions, or everyone except them.
     * Suspicious accounts can be rejected from every country: the ones that are banned by VAC, have a private profile or a low level.
     * *Note: Steam only shows the country of people who wrote it on a public profile. Once you choose a country, invites from people without one are rejected. The level of private profiles is hidden too.*
+    * In the **Trades** tab you can decline trade offers and trade invites from people who are not your friends or from everyone. The program can only decline trades, it never accepts one.
 
 5.  **Manage People (Optional)**
-    Select someone in the window to open their profile, to never reject them again or to block and unblock them.
+    Select someone in the window to open their profile, to never reject them again or to block and unblock them. You can also search the list and delete old entries.
 
 Closing the window does not stop the program. Click its icon next to the clock to open the window again, or right click it and choose **Stop**.
 
@@ -43,7 +45,7 @@ The password is never saved. Only an encrypted login is kept in `login.dat`, and
 
 The settings are saved to `config.txt`. You can also edit this file yourself while the program is closed.
 
-Every rejected invite is saved to `invites.log` with its time, the profile link, the country and the name. Everything else the program does is written to `ARSI.log`.
+Every rejected invite and declined trade is saved to `invites.log` with its time, the profile link, the country and the name. Everything else the program does is written to `ARSI.log`.
 
 ## To run in the background
 Tick **Start with Windows** in the settings. The program now starts in the background when you sign in.

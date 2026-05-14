@@ -50,13 +50,15 @@ def save(username, token):
     with open(FILE, "wb") as f:
         f.write(crypt(ctypes.windll.crypt32.CryptProtectData, data))
 
+def expires(token):
+    claims = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["exp"]
+
 def load(username):
     try:
         with open(FILE, "rb") as f:
             saved = json.loads(crypt(ctypes.windll.crypt32.CryptUnprotectData, f.read()))
-        claims = saved["token"].split(".")[1]
-        expires = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["exp"]
-        if saved["username"] == username and expires > time.time():
+        if saved["username"] == username and expires(saved["token"]) > time.time():
             return saved["token"]
     except (OSError, ValueError, KeyError, IndexError):
         pass
