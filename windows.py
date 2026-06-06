@@ -15,11 +15,12 @@ import countries
 import history
 import skin
 import tray
+import updates
 from skin import px
 
 requests = queue.SimpleQueue()
 root = login = main_window = settings = None
-status = SimpleNamespace(text="Connecting...", connected=False, account="")
+status = SimpleNamespace(text="Connecting...", connected=False, account="", newest="")
 RESULTS = {"rejected": "Rejected", "blocked": "Blocked", "unblocked": "Unblocked", "declined": "Trade declined"}
 
 def run(function, *args):
@@ -215,8 +216,11 @@ class Main(Window):
         self.top.bind("<Control-f>", lambda event: self.search.focus())
         ttk.Label(line, text="Search").pack(side="right", padx=px(6))
 
-        self.totals = ttk.Label(self.body, style="Note.TLabel")
-        self.totals.pack(side="bottom", anchor="w", pady=(px(10), 0))
+        line = ttk.Frame(self.body)
+        line.pack(side="bottom", fill="x", pady=(px(10), 0))
+        self.totals = ttk.Label(line, style="Note.TLabel")
+        self.totals.pack(side="left")
+        self.get_update = ttk.Button(line, command=lambda: os.startfile(updates.PAGE))
         line = ttk.Frame(self.body)
         line.pack(side="bottom", fill="x", pady=(px(12), 0))
         self.actions = [ttk.Button(line, width=12, command=command)
@@ -231,6 +235,7 @@ class Main(Window):
         frame.pack(fill="both", expand=True)
         # The Tab key goes on to the buttons from the list.
         line.lift()
+        self.get_update.master.lift()
         for column, text, width in columns:
             self.list.heading(column, text=text, anchor="w")
             self.list.column(column, width=px(width), minwidth=px(60), stretch=column == "name")
@@ -312,6 +317,9 @@ class Main(Window):
 
     def show_status(self):
         self.status.configure(text=status.text, foreground=skin.BRASS if status.connected else skin.TEXT)
+        if status.newest:
+            self.get_update.configure(text=f"Get version {status.newest}")
+            self.get_update.pack(side="right")
         self.update_actions()
 
     def person(self):
@@ -395,6 +403,7 @@ class Settings(Window):
         line.pack(fill="x", pady=(px(12), 0))
         ttk.Button(line, text="Cancel", command=self.close).pack(side="right")
         ttk.Button(line, text="Save", command=self.save).pack(side="right", padx=px(6))
+        ttk.Label(line, text=f"Version {updates.VERSION}", style="Note.TLabel").pack(side="left")
         self.show()
 
     def build_general(self, page):
@@ -423,6 +432,8 @@ class Settings(Window):
                    self.values["online"]).pack(anchor="w")
         self.check(page, "Show a notification when someone is rejected", "notify",
                    self.values["notify"]).pack(anchor="w", pady=(px(2), 0))
+        self.check(page, "Tell me when a new version is out", "updates",
+                   self.values["updates"]).pack(anchor="w", pady=(px(2), 0))
         self.autostart = tray.starts_with_windows()
         self.check(page, "Start with Windows", "autostart", self.autostart).pack(anchor="w", pady=(px(2), px(14)))
 
@@ -558,7 +569,8 @@ class Settings(Window):
             return
 
         new = dict(message=self.message.get().strip(), allowed=people, online=self.checked("online"),
-                   notify=self.checked("notify"), decline_trades=root.getvar("decline_trades"),
+                   notify=self.checked("notify"), updates=self.checked("updates"),
+                   decline_trades=root.getvar("decline_trades"),
                    block_after=int(self.limit.get() or 0) if self.checked("block") else 0,
                    reject_from=reject_from, countries=countries.shorten(self.chosen), accounts=accounts,
                    min_level=min_level)
@@ -606,6 +618,11 @@ def open_settings():
 
 def show_status(text, connected, account):
     status.text, status.connected, status.account = text, connected, account
+    if main_window and main_window.seen is not None:
+        main_window.show_status()
+
+def show_update(version):
+    status.newest = version
     if main_window and main_window.seen is not None:
         main_window.show_status()
 

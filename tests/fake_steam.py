@@ -52,7 +52,7 @@ start, tick = time.time(), time.monotonic()
 
 report = {key: [] for key in ("logons", "events", "delivered", "outgoing", "sent", "sleeps", "errors", "auth",
                               "icon", "menus", "opened", "form", "settings", "windows", "main", "problems",
-                              "pages", "xml", "declined", "told", "questions")}
+                              "pages", "xml", "declined", "told", "questions", "github")}
 report.update(connections=0, lookups=0, pongs=0, offers_read=0, access_tokens=0)
 
 names = {OWN_ID: "Test Account"}
@@ -184,8 +184,20 @@ def web_api(interface, method, version=1, params=None, caller=None, **kwargs):
     return {"response": {"serverlist": [{"endpoint": "127.0.0.1:%d" % server.server_port}]}}
 
 
-def website(url, params, timeout):
+def website(url, timeout, params=None):
+    if url == updates.API:
+        return newest_release()
     return trade_offers(params) if url == trades.OFFERS else profile_page(url, params)
+
+
+def newest_release():
+    version = scenario.get("release")
+    report["github"].append(version)
+    if version == "offline":
+        raise requests.ConnectionError("no network")
+    # GitHub answers like this while there is no release.
+    reply = {"tag_name": version} if version else {"message": "Not Found"}
+    return SimpleNamespace(ok=bool(version), json=lambda: reply)
 
 
 def trade_offers(params):
@@ -594,7 +606,7 @@ def use_settings(window, changes):
         if name in changes:
             next(widget for widget in descendants(window.top) if widget.winfo_class() == "TRadiobutton" and (
                  str(widget.cget("variable")), str(widget.cget("value"))) == (name, changes[name])).invoke()
-    for name in ("block", "online", "autostart", "notify", "vac", "private", "level"):
+    for name in ("block", "online", "autostart", "notify", "updates", "vac", "private", "level"):
         if name in changes and changes[name] != window.checked(name):
             next(widget for widget in descendants(window.top) if widget.winfo_class() == "TCheckbutton"
                  and str(widget.cget("variable")) == name).invoke()
@@ -675,6 +687,7 @@ def note_main_window(window):
         "countries": [window.list.set(line, "country") for line in window.list.get_children()],
         "selected": window.person()[2], "status": window.status.cget("text"), "totals": window.totals.cget("text"),
         "empty": window.empty.cget("text") if window.empty.winfo_manager() else "",
+        "update": window.get_update.cget("text") if window.get_update.winfo_manager() else "",
         "buttons": {button.cget("text"): not button.instate(["disabled"]) for button in window.actions}})
 
 
@@ -776,6 +789,7 @@ import steam_login
 import steam_socket
 import trades
 import tray
+import updates
 import windows
 
 steam_socket.URL, steam_socket.TIMEOUT = "ws://{}:{}/cmsocket/", patience

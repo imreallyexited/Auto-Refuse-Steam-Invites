@@ -20,7 +20,7 @@ INVISIBLE, ONLINE = 7, 1
 KEYS = {"username": "username", "message": "message", "online": "online",
         "allowed": "never be rejected", "block": "block someone", "reject_from": "whose invites",
         "countries": "countries or regions", "accounts": "which accounts", "min_level": "steam level",
-        "trades": "trade offers", "notify": "notification"}
+        "trades": "trade offers", "notify": "notification", "updates": "new version"}
 OLD_CONFIG = """// Put your Steam username here:
 username
 // Put your Steam password here:
@@ -472,7 +472,7 @@ class Config(ArsiTest):
     def test_everything_saved_is_read_back(self):
         values = {"username": "someone", "message": "//Şu an {name}, olmaz 👋", "allowed": ["%d Ali" % A, str(B)],
                   "block_after": 0, "online": True, "reject_from": "others", "countries": ["TR", "North America"],
-                  "accounts": ["vac", "private"], "min_level": 12, "decline_trades": "strangers", "notify": False}
+                  "accounts": ["vac", "private"], "min_level": 12, "decline_trades": "strangers", "notify": False, "updates": False}
         for start in ("shipped", "missing"):
             with self.subTest(start):
                 self.assertEqual({**self.save(**values), **values}, self.config("config.load()"))
@@ -494,8 +494,9 @@ class Config(ArsiTest):
     def test_notifications_are_on_unless_turned_off(self):
         for value, expected in (("yes", True), ("", True), ("no", False), ("No", False)):
             with self.subTest(value):
-                self.configure(notify=value)
-                self.assertEqual(self.config("config.load()")["notify"], expected)
+                self.configure(notify=value, updates=value)
+                values = self.config("config.load()")
+                self.assertEqual((values["notify"], values["updates"]), (expected, expected))
 
     def test_saving_keeps_everything_else_in_the_file(self):
         (self.app / "config.txt").write_text(OLD_CONFIG, encoding="utf-8")
@@ -597,8 +598,8 @@ class Settings(ArsiTest):
         self.assertEqual((self.value("accounts"), self.value("min_level")), ("private", "0"))
 
     def test_trades_and_notifications(self):
-        self.change(decline_trades="everyone", notify=False)
-        self.assertEqual((self.value("trades"), self.value("notify")), ("everyone", "no"))
+        self.change(decline_trades="everyone", notify=False, updates=False)
+        self.assertEqual([self.value(name) for name in ("trades", "notify", "updates")], ["everyone", "no", "no"])
 
     def test_nothing_can_be_ticked_while_everyone_is_rejected(self):
         self.change(vac=True, level=True)
@@ -1007,6 +1008,60 @@ class Notifications(ArsiTest):
     def test_click_opens_the_window(self):
         self.run_app("--background", exe=PYTHONW, clicks=[{"notification": True}], until={"ok": 1}, linger=1)
         self.assertEqual(self.report["windows"], ["Auto-Refuse-Steam-Invites"])
+
+
+class Updates(ArsiTest):
+    page = "latest"
+
+    def look(self, **options):
+        self.run_app(until={"ok": 1}, **{"main": [{}], "linger": 3, **options})
+        self.assertEqual((self.err, len(self.report["github"])), ("", 1))
+        shown, = self.report["main"]
+        return self.report["told"], shown["update"]
+
+    def test_newer_version_is_shown(self):
+        told, button = self.look(release="v9.10", main=[{"press": "Get version 9.10"}])
+        self.assertEqual((told, button), ([["Version 9.10 is out", "Click here to open the download page"]], "Get version 9.10"))
+        self.assertEqual(self.report["opened"], [self.page])
+
+    def test_click_on_the_notification_opens_the_page(self):
+        self.look(release="v9", clicks=[{"notification": True}])
+        self.assertEqual((self.report["opened"], len(self.report["windows"])), ([self.page], 1))
+
+    def test_nothing_is_shown_without_a_newer_version(self):
+        self.assertEqual(self.look(release="v" + self.version()), ([], ""))
+        for release in ("v0.9", "v1.0-alpha", "something", None, "offline"):
+            with self.subTest(release):
+                self.run_app(release=release, until={"ok": 1}, linger=0.5)
+                self.assertEqual((self.report["github"], self.report["told"], self.err), ([release], [], ""))
+
+    def test_can_be_turned_off(self):
+        self.configure(updates="no")
+        self.run_app(release="v9.10", until={"ok": 1}, linger=0.8)
+        self.assertEqual((self.report["github"], self.report["told"]), ([], []))
+
+    def version(self):
+        return re.search(r'^VERSION = "(.+)"', (PROGRAM / "updates.py").read_text(encoding="utf-8"), re.M)[1]
+
+    def test_versions_are_compared_as_numbers(self):
+        code = "import updates; print(updates.number('1.10') > updates.number('v1.9') > updates.number('1.0-alpha'))"
+        result = subprocess.run([str(PYTHON), "-B", "-c", code], cwd=self.app, capture_output=True, encoding="utf-8")
+        self.assertEqual((result.stdout.strip(), result.stderr), ("True", ""))
+
+    def test_version_is_the_same_everywhere(self):
+        version = self.version()
+        self.assertIn("**Current Version:** %s\n" % version, (PROGRAM / "README.md").read_text(encoding="utf-8"))
+        text = (PROGRAM / "version.txt").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'"(?:File|Product)Version", "(.+?)"', text)), {version})
+        self.assertEqual(set(re.findall(r"vers=\((.+?)\)", text)), {", ".join((version.split(".") + ["0"] * 4)[:4])})
+
+    def test_pictures_in_the_readme_exist(self):
+        pictures = re.findall(r"!\[.+?\]\((.+?)\)", (PROGRAM / "README.md").read_text(encoding="utf-8"))
+        self.assertGreater(len(pictures), 1)
+        for picture in pictures:
+            data = (PROGRAM / picture).read_bytes()
+            self.assertTrue(data.startswith(b"\x89PNG"), picture)
+            self.assertNotRegex(data, rb"tEXt|iTXt|zTXt|eXIf|tIME")
 
 
 class Tray(ArsiTest):

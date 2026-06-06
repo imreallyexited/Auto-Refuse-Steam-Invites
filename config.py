@@ -21,6 +21,7 @@ OPTIONS = {
     "decline_trades": ("trade offers", "Whose trade offers and trade invites should be declined? (nobody, strangers = "
                        "people who are not your friends, everyone)", "nobody"),
     "notify": ("notification", "Show a notification when someone is rejected? (yes/no)", "yes"),
+    "updates": ("new version", "Look for a new version on GitHub once a day? (yes/no)", "yes"),
 }
 ACCOUNTS = ("vac", "private")
 
@@ -54,7 +55,8 @@ def load():
     for name in ("block_after", "min_level"):
         values[name] = int(values[name]) if values[name].isdecimal() else 0
     values["online"] = values["online"].lower() == "yes"
-    values["notify"] = values["notify"].lower() != "no"
+    for name in ("notify", "updates"):
+        values[name] = values[name].lower() != "no"
     # Anything else must not decline a trade by accident.
     if values["decline_trades"].lower() not in ("strangers", "everyone"):
         values["decline_trades"] = "nobody"

@@ -20,3 +20,5 @@ everyone
 nobody
 // Show a notification when someone is rejected? (yes/no)
 yes
+// Look for a new version on GitHub once a day? (yes/no)
+yes

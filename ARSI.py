@@ -63,6 +63,7 @@ import profiles
 import steam_login
 import steam_socket
 import trades
+import updates
 import windows
 
 # Steam is busy, the account itself is fine.
@@ -91,7 +92,7 @@ def on_main_thread(function, *args):
     loop.run_callback_threadsafe(gevent.spawn, function, *args)
 
 print("\n" + "="*40)
-print("   Auto-Refuse-Steam-Invites (Alpha)")
+print(f"   Auto-Refuse-Steam-Invites {updates.VERSION}")
 print("   Github: github.com/imreallyexited/Auto-Refuse-Steam-Invites")
 print("="*40 + "\n")
 
@@ -379,6 +380,16 @@ def watch_trades():
             # The text of the error can contain the login.
             print(f"WARNING: Could not check your trade offers ({type(e).__name__}).")
 
+def watch_updates():
+    while True:
+        version = updates.find() if settings["updates"] else ""
+        if version:
+            print(f"\nVersion {version} is out: {updates.PAGE}")
+            windows.run(windows.show_update, version)
+            icon.tell(f"Version {version} is out", "Click here to open the download page",
+                      partial(os.startfile, updates.PAGE))
+        client.sleep(updates.PAUSE)
+
 @client.on(EMsg.ClientUserNotifications)
 def handle_notifications(msg):
     if any(item.user_notification_type == TRADE_OFFERS and item.count for item in msg.body.notifications):
@@ -408,6 +419,7 @@ def remove_temporary_friends():
     trade_news.set()
 
 gevent.spawn(watch_trades)
+gevent.spawn(watch_updates)
 try:
     logged_in_before = False
     refusals = 0

@@ -82,7 +82,7 @@ def open_other_copy():
 
 class Icon:
     def __init__(self, menu, open_window):
-        self.menu, self.open_window = menu, open_window
+        self.menu, self.open_window, self.clicked = menu, open_window, open_window
         self.items = []
         self.data = NOTIFYICONDATA(cbSize=ctypes.sizeof(NOTIFYICONDATA), uID=1, uCallbackMessage=WM_TRAY,
                                    uFlags=NIF_MESSAGE | NIF_ICON | NIF_TIP, szTip=f"{TITLE}\nConnecting...")
@@ -107,8 +107,10 @@ class Icon:
         shell32.Shell_NotifyIconW(operation, ctypes.byref(self.data))
 
     def handle(self, window, message, wparam, lparam):
-        if message == WM_OPEN or message == WM_TRAY and lparam in (WM_LBUTTONUP, NIN_BALLOONUSERCLICK):
+        if message == WM_OPEN or message == WM_TRAY and lparam == WM_LBUTTONUP:
             self.open_window()
+        elif message == WM_TRAY and lparam == NIN_BALLOONUSERCLICK:
+            self.clicked()
         elif message == WM_TRAY and lparam == WM_RBUTTONUP:
             self.show_menu()
         elif message == WM_COMMAND:
@@ -135,8 +137,9 @@ class Icon:
         self.data.szTip = f"{TITLE}\n{text}"[:127]
         self.notify(NIM_MODIFY)
 
-    def tell(self, title, text):
-        """Shows a notification, a click on it opens the window."""
+    def tell(self, title, text, clicked=None):
+        """Shows a notification, a click on it opens the window or does something else."""
+        self.clicked = clicked or self.open_window
         self.data.szInfoTitle, self.data.szInfo, self.data.dwInfoFlags = title[:63], text[:255], INFO_FLAGS
         self.data.uFlags |= NIF_INFO
         self.notify(NIM_MODIFY)

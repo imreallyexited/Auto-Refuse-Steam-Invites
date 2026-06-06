@@ -20,12 +20,15 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -r requirements.txt
+      - name: Check the version
+        if: github.ref_type == 'tag'
+        run: python -c "import os, updates; assert os.environ['GITHUB_REF_NAME'] == 'v' + updates.VERSION"
       - name: Test
         run: python -m unittest discover -s tests -v
         env:
           TEST_PATIENCE: 3
       - name: Build
-        run: pyinstaller --onefile --noconsole --name ARSI --icon ARSI.ico --add-data ARSI.ico:. ARSI.py
+        run: pyinstaller --onefile --noconsole --name ARSI --icon ARSI.ico --add-data ARSI.ico:. --version-file version.txt ARSI.py
       - name: Package
         run: |
           New-Item package -ItemType Directory
