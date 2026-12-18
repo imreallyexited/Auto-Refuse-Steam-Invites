@@ -1,26 +1,35 @@
-# PyInstaller generated folders
 build/
 dist/
 *.spec
 
-# Python cache files
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
 
-# Environment files
-.env
+.venv/
 venv/
 env/
 
-# IDE files
 .vscode/
 .idea/
 
-# Config with passwords
 config.txt
-
-# Logs with account and invite details
-*.log
-
-# Saved Steam login
 login.dat
+.env
+.env.*
+!.env.example
+!.env.template
+credentials.json
+secrets.json
+.pypirc
+
+*.log
+*.tmp
+*.bak
+*.dmp
+Thumbs.db
+Desktop.ini

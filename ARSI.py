@@ -35,17 +35,15 @@ if BACKGROUND or sys.stdout is None:
         pass
     sys.stdout = sys.stderr = TimedLog(open("ARSI.log", "ab"), encoding="utf-8", line_buffering=True)
 
-# Fix for Google Protobuf error
+# Apply Steam compatibility patches before importing the client.
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 
-# Patching gevent and socket for Steam client
 import gevent.event
 import gevent.monkey
 import gevent.pool
 gevent.monkey.patch_socket()
 gevent.monkey.patch_ssl()
 
-# Patch for eventemitter module
 try:
     import gevent_eventemitter
     sys.modules['eventemitter'] = gevent_eventemitter
@@ -74,7 +72,6 @@ LOGIN_ERRORS = (EResult.InvalidPassword, EResult.AccessDenied, EResult.Expired, 
 MB_ICONERROR, MB_SETFOREGROUND = 0x10, 0x10000
 TRADE_OFFERS = 1
 
-# --- HELPER FUNCTIONS: END THE PROGRAM ---
 def fail(problem):
     print(f"\n{problem}")
     if not BACKGROUND:
@@ -87,8 +84,8 @@ def leave():
     # Python would wait forever for the thread of the windows.
     os._exit(0)
 
-# --- HELPER FUNCTION: LET THE OTHER THREADS USE THE STEAM CLIENT ---
 def on_main_thread(function, *args):
+    """The windows have their own threads, but the Steam client only works in this one."""
     loop.run_callback_threadsafe(gevent.spawn, function, *args)
 
 print("\n" + "="*40)
@@ -306,7 +303,6 @@ def handle_invite(user):
     rejections.spawn(reject_invite, user)
 
 def reject_invite(user):
-    # Try to get username, fallback to Steam ID
     try:
         user_id = user.name if user.name else str(user.steam_id)
     except:
@@ -440,7 +436,6 @@ try:
             client.wait_event("log_out", timeout=30)
             reached = steam_socket.connect(client)
 
-        # Attempt login
         if token:
             result = steam_login.log_on(client, username, token)
         # Logged out in the meantime
