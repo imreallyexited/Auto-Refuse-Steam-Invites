@@ -4,11 +4,11 @@
 [![Release](https://img.shields.io/github/v/release/imreallyexited/Auto-Refuse-Steam-Invites?label=release)](https://github.com/imreallyexited/Auto-Refuse-Steam-Invites/releases/latest)
 [![License](https://img.shields.io/github/license/imreallyexited/Auto-Refuse-Steam-Invites?label=license)](LICENSE.txt)
 
-A small program for Windows 10 and 11 that rejects Steam friend invites for you and keeps spam bots and strangers away. There is nothing to install.
-
-[<img src="screenshots/download.png" width="188" alt="Download for Windows">](https://github.com/imreallyexited/Auto-Refuse-Steam-Invites/releases/latest)
+A small program for Windows 10 and 11 that rejects Steam friend invites for you.
 
 ![The main window with the people who invited you](screenshots/window.png)
+
+[<img src="screenshots/download.png" width="188" alt="Download for Windows">](https://github.com/imreallyexited/Auto-Refuse-Steam-Invites/releases/latest)
 
 ## Features
 
