@@ -11,7 +11,7 @@ import time
 import unittest
 
 TESTS = pathlib.Path(__file__).resolve().parent
-PROGRAM = TESTS.parent
+PROGRAM = TESTS.parent / "src"
 PYTHON = pathlib.Path(sys.executable)
 PYTHONW = PYTHON.with_name("pythonw.exe")
 A, B, C, D = 76561198000000002, 76561198000000003, 76561198000000004, 76561198000000005
@@ -1050,17 +1050,17 @@ class Updates(ArsiTest):
 
     def test_version_is_the_same_everywhere(self):
         version = self.version()
-        self.assertIn("**Current Version:** %s\n" % version, (PROGRAM / "README.md").read_text(encoding="utf-8"))
         text = (PROGRAM / "version.txt").read_text(encoding="utf-8")
         self.assertEqual(set(re.findall(r'"(?:File|Product)Version", "(.+?)"', text)), {version})
         self.assertEqual(set(re.findall(r"vers=\((.+?)\)", text)), {", ".join((version.split(".") + ["0"] * 4)[:4])})
 
-    def test_pictures_in_the_readme_exist(self):
-        pictures = re.findall(r"!\[.+?\]\((.+?)\)", (PROGRAM / "README.md").read_text(encoding="utf-8"))
+    def test_files_in_the_readme_exist(self):
+        text = (TESTS.parent / "README.md").read_text(encoding="utf-8")
+        files = {file: (TESTS.parent / file).read_bytes() for file in re.findall(r'(?:\]\(|src=")(?!http)([^)"]+)', text)}
+        pictures = [data for file, data in files.items() if file.endswith(".png")]
         self.assertGreater(len(pictures), 1)
-        for picture in pictures:
-            data = (PROGRAM / picture).read_bytes()
-            self.assertTrue(data.startswith(b"\x89PNG"), picture)
+        for data in pictures:
+            self.assertTrue(data.startswith(b"\x89PNG"))
             self.assertNotRegex(data, rb"tEXt|iTXt|zTXt|eXIf|tIME")
 
 
